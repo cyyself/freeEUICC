@@ -9,10 +9,10 @@ use super::channel::{App, ChannelId};
 use super::command::{Cla, Command};
 use super::rfm::PrivateUse;
 use super::select::{names_aid, SelectBy, StatusData, DF_NAME_LEN, STATUS_NO_INDICATION};
-use super::{AID_ARAM, AID_ECASD, AID_ISDR};
+use super::{AID_ECASD, AID_ISDR};
 use crate::apdu::{CmdResult, Ins, Response, Sw};
 use crate::javacard::AppletId;
-use crate::transport::t0::{CommandData, Header};
+use crate::transport::apdu::{CommandData, Header};
 use crate::transport::Interface;
 use crate::uicc::stk::Template;
 use crate::Euicc;
@@ -157,7 +157,7 @@ enum Answer {
     /// the card: its response, or its error (without data)
     Card(CmdResult),
     /// a Java Card applet: its response as it gave it, also data before an
-    /// error status word (as the commercial reference card,
+    /// error status word (as the commercial reference card, esp32-euicc's
     /// docs/javacard-diff.md #7)
     Applet(Response),
 }
@@ -232,9 +232,9 @@ impl Euicc {
         response
     }
 
-    /// What P3 of a T=0 command header is (ISO/IEC 7816-3 12.2): T=0 cannot
-    /// tell case 2 from case 3 by the header, the card has to know its
-    /// commands.
+    /// What P3 of a command header is (ISO/IEC 7816-3 12.2): a header alone
+    /// cannot tell case 2 from case 3 (a compact OTA script's commands, ETSI TS
+    /// 102 226), the card has to know its commands.
     pub(crate) fn command_case(&self, header: &Header) -> CommandData {
         let (cla, ins) = (Cla(header.cla), header.ins);
         let lc = |yes: bool| if yes { CommandData::Lc } else { CommandData::None };
@@ -320,7 +320,7 @@ impl Euicc {
     /// [`card_level`] while an applet is selected on the channel: '80 10'
     /// without data (no TERMINAL PROFILE) and FETCH without a proactive
     /// command pending go to the applet, as on the commercial reference card
-    /// (docs/javacard-diff.md #9).
+    /// (esp32-euicc's docs/javacard-diff.md #9).
     fn card_level_with_applet(&self, cla: Cla, ins: Ins, has_data: bool) -> bool {
         let to_applet = match ins {
             Ins::TERMINAL_PROFILE => !has_data,
@@ -337,7 +337,7 @@ impl Euicc {
 
     /// SELECT by AID reaches a native application or an ADF of the profile.
     fn native_select_target(&self, aid: &[u8]) -> bool {
-        names_aid(aid, &AID_ISDR) || names_aid(aid, &AID_ECASD) || names_aid(aid, &AID_ARAM) || self.names_adf(aid)
+        names_aid(aid, &AID_ISDR) || names_aid(aid, &AID_ECASD) || self.names_adf(aid)
     }
 
     /// Where the command goes on the channel.  An applet deleted with its
@@ -474,7 +474,6 @@ impl Euicc {
                     None => Err(Sw::INCORRECT_P1P2),
                 }
             }
-            Ins::GET_DATA if app == App::AraM => self.aram_get_data(channel, cmd.p1, cmd.p2, omax),
             // GlobalPlatform data: a secure channel is needed
             Ins::GET_DATA if matches!(app, App::IsdR | App::Isd) => Err(Sw::SECURITY_NOT_SATISFIED),
             Ins::GET_DATA if app == App::Ecasd => Err(Sw::INCORRECT_P1P2),

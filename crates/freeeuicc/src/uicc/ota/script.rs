@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::config::Rfm;
 use crate::apdu::{Ins, Response, Sw};
 use crate::tlv::{self, Tag, Tlv, TlvBuilder};
-use crate::transport::t0::{CommandData, Header};
+use crate::transport::apdu::{CommandData, Header};
 use crate::Euicc;
 
 /// The response data of a script at most: the PoR fits one RP-ACK.

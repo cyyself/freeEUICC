@@ -70,6 +70,9 @@ impl Euicc {
         // the REFRESH replaces whatever was pending: a parked toolkit applet must
         // not resume and overwrite it (its late TERMINAL RESPONSE is then stale)
         self.jc_tk_reset();
+        if !self.uicc.proactive.command.is_empty() {
+            self.stk_command_dropped(); // the card's system command, not fetched: never answered
+        }
         let p = &mut self.uicc.proactive;
         p.command.clear();
         p.command.extend_from_slice(&REFRESH_UICC_RESET);
@@ -116,7 +119,7 @@ impl Euicc {
     }
 
     /// FETCH (TS 102 221 11.2.2): the pending proactive command, for the
-    /// terminal on the SIM contacts.
+    /// terminal.
     pub(super) fn fetch(&mut self, omax: usize) -> CmdResult {
         let p = &self.uicc.proactive;
         if self.uicc.interface != Interface::Terminal || p.command.is_empty() {
@@ -133,7 +136,7 @@ impl Euicc {
         Ok(Response::ok(command))
     }
 
-    /// TERMINAL RESPONSE (TS 102 221 11.2.3), for the terminal on the SIM contacts.
+    /// TERMINAL RESPONSE (TS 102 221 11.2.3), from the terminal.
     pub(super) fn terminal_response(&mut self, data: &[u8]) -> CmdResult {
         if self.uicc.interface != Interface::Terminal {
             return Err(Sw::CONDITIONS_NOT_SATISFIED);

@@ -6,7 +6,7 @@ use crate::crypto::{self, Curve};
 use crate::es10::tests::{rsp_keys, RSP_LOCK};
 use crate::rsp::profiles::SlotId;
 use crate::tlv::{self, Tag, TlvIter};
-use crate::transport::t0::{CommandData, Header};
+use crate::transport::apdu::{CommandData, Header};
 use crate::uicc::fs::NodeFlags;
 use alloc::format;
 use alloc::string::String;
@@ -119,11 +119,11 @@ fn run(name: &str) {
     let path = crate::uicc::ota::tests::vector_path("uicc", name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.identity.use_builtin(); // the SGP.26 credentials and EID, as the C core's
     let mut rmax = 300usize;
     let mut ctx: Option<FileViewContext> = None;
     let mut compared = 0;
+    let mut changes: std::vec::Vec<(usize, String)> = std::vec::Vec::new();
     for (ln, line) in text.lines().enumerate() {
         let ln = ln + 1;
         if line.is_empty() || line.starts_with('#') {
@@ -170,8 +170,8 @@ fn run(name: &str) {
             "if" => e.uicc.interface = Interface::from_index(w[1].parse().unwrap()).unwrap(),
             #[cfg(javacard)]
             "jcload" => {
-                let lf = std::fs::read(format!("{}/../../testdata/javacard/{}", env!("CARGO_MANIFEST_DIR"), w[1]))
-                    .unwrap();
+                let lf =
+                    std::fs::read(format!("{}/../../testdata/javacard/{}", env!("CARGO_MANIFEST_DIR"), w[1])).unwrap();
                 let slot = u8::from_str_radix(w[2], 16).unwrap();
                 let r = e.with_jc(|rt| rt.load_package(&lf, rjcvm::SlotId::new(slot))).unwrap();
                 got = Some(format!("{}", crate::javacard::test_support::load_code(r)));
@@ -272,54 +272,24 @@ fn run(name: &str) {
             }
             _ => {
                 // answers that intentionally follow the commercial reference card
-                // instead of the C core (docs/javacard-diff.md)
+                // instead of the C core (esp32-euicc's docs/javacard-diff.md)
                 let want = match (name, ln) {
                     ("applet", 33) => "6D00".into(), // #9: FETCH, nothing pending, goes to the applet
-                    // ARA-M: an OMAPI rule (with AID-REF-DO) besides each carrier-privilege
-                    // rule, "*" on the ISD-R only (aram.rs); the refresh tag follows the layout
-                    ("channels", 208 | 218) => "DF20081045D07E2525787B9000".into(),
-                    ("channels", 209 | 212) | ("applet", 71) => aram_default_part(0),
-                    ("channels", 210 | 213) => aram_default_part(1), // GET DATA [Next]
-                    ("channels", 214) => aram_default_part(2),
                     _ => alloc::string::String::from(want),
                 };
-                assert_eq!(got, want, "{name}:{ln}: {line}")
+                if crate::uicc::ota::tests::update_mode() && got != want {
+                    changes.push((ln, got.clone()));
+                } else {
+                    assert_eq!(got, want, "{name}:{ln}: {line}")
+                }
             }
         }
         compared += 1;
     }
     println!("{name}: {compared} answers compared");
+    crate::uicc::ota::tests::rewrite_answers(&path, &changes);
     assert!(compared > 0);
     erase();
-}
-
-/// The community keys the ARA-M rules name (`aram.rs`), in their order.
-const ARAM_COMMUNITY: [&str; 7] = [
-    "2A2FA878BC7C3354C2CF82935A5945A3EDAE4AFA",
-    "C47350C7BA682B34A3E584A0D58463EA42B1AD73",
-    "D1C0F48B370E74D4EA4770ED4C3CD70A3198D31F",
-    "114514191909BEEF280CA91DE875403B03999682",
-    "65D0571854AFEC519A90F92D7C5D8CF8148DA373",
-    "6666666666A2BD0BAF0A822766B4F6522500A655",
-    "8D48ECFAF44C5752145EE28B3EB7429CC6627E98",
-];
-
-/// GET DATA [All] on the ARA-M with the default "*,community", built from GP SEAC
-/// by hand: per community key a carrier-privilege rule (C1 + PERM-AR-DO) and an
-/// OMAPI rule (4F 00 + C1), then all apps on the ISD-R (4F <ISD-R> C1 00). The
-/// Response-ALL-AR-DO comes in parts of 255 bytes: part `n` with its '9000'
-/// (part 0 answers GET DATA [All], the others GET DATA [Next]).
-fn aram_default_part(n: usize) -> String {
-    let mut rules = String::new();
-    for k in ARAM_COMMUNITY {
-        rules += &format!("E22AE116C114{k}E310D00101D10101DB080000000000000001");
-        rules += &format!("E222E1184F00C114{k}E306D00101D10101");
-    }
-    rules += "E21EE1144F10A0000005591010FFFFFFFF8900000100C100E306D00101D10101";
-    let all = format!("FF4082{:04X}{rules}", rules.len() / 2);
-    let part = &all[(n * 510).min(all.len())..((n + 1) * 510).min(all.len())];
-    assert!(!part.is_empty(), "the rules have no part {n}");
-    format!("{part}9000")
 }
 
 #[test]
@@ -417,7 +387,6 @@ fn pin_gating_deactivated_files_rfm_commands() {
     let _j = crate::javacard::test_support::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     crate::platform::testing::init();
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.identity.use_builtin();
     let upp = variant(
         &package("TS48v5_SAIP2.3_NoBERTLV"),
@@ -501,7 +470,6 @@ fn disabled_pin_rules() {
     crate::platform::testing::init();
     let x = |e: &mut Euicc, c: &str| -> u16 { e.process_command(&hx(c), 300).sw.0 };
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.identity.use_builtin();
     let upp = package("TS48v5_SAIP2.3_NoBERTLV");
     let im = crate::saip::build_fs(&upp, None).unwrap();
@@ -540,7 +508,6 @@ fn pin_counter_first() {
     let (right, wrong) = ("002000010830303030FFFFFFFF", "00200001083131313131313131");
     for first in [true, false] {
         let mut e = std::boxed::Box::<Euicc>::default();
-        e.cfg.stk_menu = crate::StkMenu::NONE;
         e.cfg.pin_counter_first = first;
         e.identity.use_builtin();
         let upp = package("TS48v5_SAIP2.3_NoBERTLV");
@@ -590,7 +557,6 @@ fn pin_counter_first_not_stored() {
     let x = |e: &mut Euicc, c: &str| -> u16 { e.process_command(&hx(c), 300).sw.0 };
     let (right, wrong, status) = ("002000010830303030FFFFFFFF", "00200001083131313131313131", "0020000100");
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.cfg.pin_counter_first = true;
     e.identity.use_builtin();
     let im = crate::saip::build_fs(&package("TS48v5_SAIP2.3_NoBERTLV"), None).unwrap();
@@ -601,7 +567,7 @@ fn pin_counter_first_not_stored() {
     assert_eq!(x(&mut e, "002800010830303030FFFFFFFF"), 0x9000); // ENABLE PIN1
     e.flush();
     // PIN1 verified over USB, two wrong attempts on the terminal: one left
-    e.uicc.interface = Interface::Usb;
+    e.uicc.interface = Interface::HostA;
     e.reset_card_session();
     assert_eq!(x(&mut e, right), 0x9000);
     e.uicc.interface = Interface::Terminal;
@@ -611,7 +577,7 @@ fn pin_counter_first_not_stored() {
         assert_eq!(x(&mut e, right), 0x6581);
     }
     assert_eq!(x(&mut e, status), 0x63C1, "the attempt is not spent");
-    e.uicc.interface = Interface::Usb;
+    e.uicc.interface = Interface::HostA;
     assert_eq!(x(&mut e, status), 0x9000, "still verified over USB");
     e.uicc.interface = Interface::Terminal;
     assert_eq!(x(&mut e, right), 0x9000);
@@ -642,7 +608,6 @@ fn card_on_test_files() -> std::boxed::Box<Euicc> {
     b.link(link, cyclic);
     b.add(&file(FileType::BerTlv, 0x6F03, Some(mf), 0, 0, 32), 0xFF).unwrap();
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.identity.use_builtin();
     e.fs.activate(b.finish().unwrap(), None);
     e.reset_card_session();
@@ -698,51 +663,6 @@ fn review_command_fixes() {
     assert_eq!(x(&mut e, "81F200FF00"), "6A86");
     assert_eq!(x(&mut e, "81F2000C00"), "9000");
     assert_eq!(x(&mut e, "81F2000000"), "8410A0000005591010FFFFFFFF89000001009000");
-}
-
-/// review: a GET DATA [All] / [Next] transfer of the ARA-M rules is one
-/// logical channel's (Android's telephony and OMAPI read them on two channels
-/// at once; the default rules come in 3 parts); selecting the ARA-M again or
-/// a new channel starts none, another interface's channels have their own
-#[test]
-fn aram_transfer_per_channel() {
-    let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _j = crate::javacard::test_support::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut e = card_on_test_files();
-    let x = |e: &mut Euicc, c: &str| answer(e, c);
-    let select = "A4040C09A00000015141434C00";
-    for (open, cla) in [("019000", "01"), ("029000", "02")] {
-        assert_eq!(x(&mut e, "0070000001"), open);
-        assert_eq!(x(&mut e, &(String::from(cla) + select)), "9000");
-    }
-    let (all1, all2, next1, next2) = ("81CAFF4000", "82CAFF4000", "81CAFF6000", "82CAFF6000");
-    assert_eq!(x(&mut e, all1), aram_default_part(0));
-    assert_eq!(x(&mut e, all2), aram_default_part(0));
-    assert_eq!(x(&mut e, next1), aram_default_part(1));
-    assert_eq!(x(&mut e, next2), aram_default_part(1));
-    assert_eq!(x(&mut e, next1), aram_default_part(2));
-    assert_eq!(x(&mut e, next1), "6985");
-    assert_eq!(x(&mut e, next2), aram_default_part(2));
-    // the ARA-M selected again: no [Next] of the earlier transfer
-    assert_eq!(x(&mut e, all1), aram_default_part(0));
-    assert_eq!(x(&mut e, &(String::from("01") + select)), "9000");
-    assert_eq!(x(&mut e, next1), "6985");
-    // a channel closed and opened again: none either
-    assert_eq!(x(&mut e, all2), aram_default_part(0));
-    assert_eq!(x(&mut e, "0070800200"), "9000");
-    assert_eq!(x(&mut e, "0070000001"), "029000");
-    assert_eq!(x(&mut e, &(String::from("02") + select)), "9000");
-    assert_eq!(x(&mut e, next2), "6985");
-    // channel 1 of the terminal and of USB
-    assert_eq!(x(&mut e, all1), aram_default_part(0));
-    e.reset_host_interface(crate::transport::Interface::Usb);
-    e.uicc.interface = crate::transport::Interface::Usb;
-    assert_eq!(x(&mut e, "0070000001"), "019000");
-    assert_eq!(x(&mut e, &(String::from("01") + select)), "9000");
-    assert_eq!(x(&mut e, all1), aram_default_part(0));
-    assert_eq!(x(&mut e, next1), aram_default_part(1));
-    e.uicc.interface = crate::transport::Interface::Terminal;
-    assert_eq!(x(&mut e, next1), aram_default_part(1));
 }
 
 /// review: the blocks of a STORE DATA command are those of one logical
@@ -813,7 +733,6 @@ fn access_rule_nesting() {
         b.add(&node(FileType::Transparent, fid, Some(mf), 0, 0, 1, ArrRef::new(0x2F06, record)), 0xAB).unwrap();
     }
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.fs.activate(b.finish().unwrap(), None);
     e.reset_card_session();
     for (select, read) in [("00A4000C026F10", "AB9000"), ("00A4000C026F11", "6982")] {
@@ -831,7 +750,6 @@ fn usim_card_and_3g_auth() -> (std::boxed::Box<Euicc>, String) {
     let aka = "8001018101008210000102030405060708090A0B0C0D0E0F8310000000000000000000000000000000008603000003";
     let upp = variant(&package("TS48v5_SAIP2.3_NoBERTLV"), Some(&hx(aka)), &[], None);
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.identity.use_builtin();
     e.fs.activate(crate::saip::build_fs(&upp, None).unwrap(), SlotId::new(6));
     e.profiles.set_enabled_for_test(SlotId::new(6));
@@ -893,7 +811,6 @@ fn review_naa_fixes() {
     let aka = "8001018101008210000102030405060708090A0B0C0D0E0F8310000000000000000000000000000000008603000003";
     let upp = variant(&package("TS48v5_SAIP2.3_NoBERTLV"), Some(&hx(aka)), &[], None);
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.identity.use_builtin();
     e.fs.activate(crate::saip::build_fs(&upp, None).unwrap(), SlotId::new(6));
     e.profiles.set_enabled_for_test(SlotId::new(6));
@@ -922,7 +839,7 @@ fn review_naa_fixes() {
     // PIN1 verified on the terminal, then blocked over USB: no longer verified on the terminal
     assert_eq!(x(&mut e, "002000010830303030FFFFFFFF"), "9000");
     assert_ne!(x(&mut e, "8078000100"), "6982", "GET IDENTITY with PIN1 verified");
-    e.uicc.interface = crate::transport::Interface::Usb;
+    e.uicc.interface = crate::transport::Interface::HostA;
     e.reset_card_session();
     for want in ["63C2", "63C1", "63C0"] {
         assert_eq!(x(&mut e, "00200001083131313131313131"), want);
@@ -932,7 +849,7 @@ fn review_naa_fixes() {
     assert_eq!(x(&mut e, gsm_auth), "6982");
     // unblocked over USB: the terminal's verification from before the block does not
     // count again (before, it did)
-    e.uicc.interface = crate::transport::Interface::Usb;
+    e.uicc.interface = crate::transport::Interface::HostA;
     assert_eq!(x(&mut e, "002C000110313131313131313130303030FFFFFFFF"), "9000"); // UNBLOCK PIN1 with PUK1
     e.uicc.interface = crate::transport::Interface::Terminal;
     assert_eq!(x(&mut e, "8078000100"), "6982", "GET IDENTITY with PIN1 unblocked elsewhere");
@@ -953,7 +870,6 @@ fn gsm_security_context() {
     let x = |e: &mut Euicc, c: &str| answer(e, c);
     let gsm_auth = "008800801110000102030405060708090A0B0C0D0E0F";
     let mut e = std::boxed::Box::<Euicc>::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE;
     e.fs.activate(crate::saip::build_fs(&package("TS48v5_SAIP2.3_NoBERTLV"), None).unwrap(), None);
     e.reset_card_session();
     let adf = e.fs.find_adf(&hx("A0000000871002FF49FF0589")).unwrap();

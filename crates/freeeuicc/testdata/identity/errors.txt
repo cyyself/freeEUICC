@@ -1,7 +1,7 @@
 eid 89049032123451234512345678901235 builtin | ok
-commit | ERR no provisioning in progress (prov begin)
-put 0 ci ci0.der 0 470 | ERR no provisioning in progress (prov begin)
-keygen 0 nist | ERR no provisioning in progress (prov begin)
+commit | ERR no identity is being provisioned
+put 0 ci ci0.der 0 470 | ERR no identity is being provisioned
+keygen 0 nist | ERR no identity is being provisioned
 begin | ok
 commit | ERR no credential set
 begin | ok
@@ -183,7 +183,7 @@ keygen 7 nist | ERR set must be 0..3
 keygen 0 brp | ok
 put 1 ci ci0.der 0 470 | ok
 abort | ok
-commit | ERR no provisioning in progress (prov begin)
+commit | ERR no identity is being provisioned
 begin | ok
 put 0 ci ci0.der 0 470 | ok
 put 0 eum eum0.der 0 500 | ok

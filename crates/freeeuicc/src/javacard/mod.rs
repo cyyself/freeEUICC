@@ -30,9 +30,9 @@ use crate::uicc::FileViewContext;
 use crate::{logw, Euicc};
 
 #[cfg(javacard)]
-const _: () = assert!(rjcvm::PRESENT, "crates/euicc and crates/rjcvm disagree about the rjcvm/ submodule");
+const _: () = assert!(rjcvm::PRESENT, "crates/freeeuicc and crates/rjcvm disagree about the rjcvm/ submodule");
 #[cfg(not(javacard))]
-const _: () = assert!(!rjcvm::PRESENT, "crates/euicc and crates/rjcvm disagree about the rjcvm/ submodule");
+const _: () = assert!(!rjcvm::PRESENT, "crates/freeeuicc and crates/rjcvm disagree about the rjcvm/ submodule");
 
 /// An applet instance of the runtime.
 #[cfg(javacard)]
@@ -48,14 +48,6 @@ pub(crate) enum AppletId {}
 pub(crate) const JC_MAX_PKGS: usize = 8;
 /// the largest response a toolkit applet posts
 pub(crate) const TK_BUF: usize = 255;
-
-/// The terminal did not send the command data a [`DataFetch`] asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NotReceived;
-
-/// T=0 lazy receive: receives the current command's data on demand (procedure
-/// byte + Lc bytes).  Only an applet asks for it.
-pub(crate) type DataFetch = fn(&mut Euicc, &mut [u8]) -> Result<(), NotReceived>;
 
 // The PE-Application of a profile package (SIMalliance / TCA eUICC Profile
 // Package: Interoperable Format Technical Specification, 8.7)
@@ -672,13 +664,12 @@ impl rjcvm::Host for Euicc {
     fn interface(&self) -> rjcvm::Interface {
         rjcvm::Interface(self.command_interface() as u8)
     }
+    // the command APDUs come whole (the APDU level): no data to receive later
     fn data_fetch_available(&self) -> bool {
-        self.uicc.data_fetch.is_some()
+        false
     }
-    fn data_fetch(&mut self, len: usize) -> Option<Vec<u8>> {
-        let f = self.uicc.data_fetch?;
-        let mut buf = alloc::vec![0u8; len];
-        f(self, &mut buf).ok().map(|()| buf)
+    fn data_fetch(&mut self, _len: usize) -> Option<Vec<u8>> {
+        None
     }
     fn slot(&self) -> Option<rjcvm::SlotId> {
         runtime_slot(self.fs.slot)

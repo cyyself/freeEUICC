@@ -4,8 +4,6 @@
 
 pub(crate) mod cert;
 pub(crate) mod crl;
-#[rustfmt::skip] // generated: tools/gen_dummy_profile.py
-pub(crate) mod dummy_profile;
 pub(crate) mod identity;
 pub(crate) mod notif;
 pub(crate) mod profiles;

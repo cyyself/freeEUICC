@@ -38,10 +38,8 @@ impl Tag {
     pub(super) const DURATION: Tag = Tag(0x04);
     pub(super) const ALPHA_IDENTIFIER: Tag = Tag(0x05);
     pub(crate) const SMS_TPDU: Tag = Tag(0x0B);
-    pub(super) const TEXT_STRING: Tag = Tag(0x0D);
     pub(super) const ITEM: Tag = Tag(0x0F);
     pub(super) const ITEM_IDENTIFIER: Tag = Tag(0x10);
-    pub(super) const RESPONSE_LENGTH: Tag = Tag(0x11);
     pub(super) const HELP_REQUEST: Tag = Tag(0x15);
     pub(super) const ITEMS_NEXT_ACTION_INDICATOR: Tag = Tag(0x18);
     pub(super) const EVENT_LIST: Tag = Tag(0x19);
@@ -61,11 +59,6 @@ impl Tag {
             Err(_) if crate::c_compat() => Tag(t.tag.0.to_be_bytes()[3] & !Tag::COMPREHENSION_REQUIRED),
             Err(_) => Tag::LONGER,
         }
-    }
-
-    /// `tag`, without its flag, is this one.
-    pub(super) fn is(self, tag: u8) -> bool {
-        self.0 == tag
     }
 
     /// The tag with the comprehension required flag, as the TLV parser gives it.
@@ -94,9 +87,6 @@ pub(crate) enum CommandType {
     PollingOff = 0x04,
     SetUpEventList = 0x05,
     SendShortMessage = 0x13,
-    DisplayText = 0x21,
-    GetInput = 0x23,
-    SelectItem = 0x24,
     SetUpMenu = 0x25,
 }
 
@@ -108,20 +98,14 @@ pub(crate) struct Qualifier(pub(super) u8);
 impl Qualifier {
     /// no option of the command
     pub(crate) const NONE: Qualifier = Qualifier(0x00);
-    /// DISPLAY TEXT: normal priority, wait for the user to clear the message
-    pub(super) const WAIT_FOR_USER: Qualifier = Qualifier(0x80);
-    /// SELECT ITEM: help information available
+    /// SET UP MENU: help information available
     pub(super) const HELP_AVAILABLE: Qualifier = Qualifier(0x80);
-    /// GET INPUT: characters from the SMS default alphabet (b1), echoed,
-    /// unpacked, no help
-    pub(super) const ALPHABET: Qualifier = Qualifier(0x01);
 }
 
 /// A device identity (TS 102 223 8.7).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum Device {
-    Display = 0x02,
     Uicc = 0x81,
     Terminal = 0x82,
     Network = 0x83,
@@ -212,23 +196,20 @@ pub(super) struct Facility {
 impl Facility {
     pub(super) const MENU_SELECTION: Facility = Facility { byte: 0, mask: 0x08 };
     pub(super) const UCS2_DISPLAY: Facility = Facility { byte: 1, mask: 0x40 };
-    pub(super) const DISPLAY_TEXT: Facility = Facility { byte: 2, mask: 0x01 };
-    pub(super) const GET_INPUT: Facility = Facility { byte: 2, mask: 0x04 };
     pub(super) const POLL_INTERVAL: Facility = Facility { byte: 2, mask: 0x20 };
     pub(super) const POLLING_OFF: Facility = Facility { byte: 2, mask: 0x40 };
-    pub(super) const SELECT_ITEM: Facility = Facility { byte: 3, mask: 0x01 };
     pub(super) const SET_UP_MENU: Facility = Facility { byte: 3, mask: 0x20 };
     pub(super) const SET_UP_EVENT_LIST: Facility = Facility { byte: 4, mask: 0x01 };
 }
 
-/// The TERMINAL PROFILE of a card session (TS 102 223 5.2; its first bytes:
-/// the card's commands and the toolkit applets' look at no more).
+/// The TERMINAL PROFILE of a card session (TS 102 223 5.2), whole: the
+/// toolkit applets read any of its bytes (TerminalProfile.check).
 #[derive(Clone, Default, Debug)]
 pub(super) struct TerminalProfile(Vec<u8>);
 
 impl TerminalProfile {
-    /// The bytes kept.
-    pub(super) const MAX: usize = 32;
+    /// The bytes kept: as many as a command carries.
+    pub(super) const MAX: usize = 255;
 
     pub(super) fn new(profile: &[u8]) -> TerminalProfile {
         TerminalProfile(profile[..profile.len().min(Self::MAX)].to_vec())
@@ -238,12 +219,9 @@ impl TerminalProfile {
         self.0.get(facility.byte).is_some_and(|&b| b & facility.mask != 0)
     }
 
-    /// The terminal has the card's menus: SET UP MENU, SELECT ITEM and the
-    /// menu selection.
+    /// The terminal has the card's menu: SET UP MENU and the menu selection.
     pub(super) fn has_menus(&self) -> bool {
-        self.supports(Facility::SET_UP_MENU)
-            && self.supports(Facility::SELECT_ITEM)
-            && self.supports(Facility::MENU_SELECTION)
+        self.supports(Facility::SET_UP_MENU) && self.supports(Facility::MENU_SELECTION)
     }
 
     pub(super) fn as_bytes(&self) -> &[u8] {
@@ -259,7 +237,6 @@ impl GeneralResult {
     pub(super) const SESSION_TERMINATED_BY_USER: GeneralResult = GeneralResult(0x10);
     pub(super) const BACKWARD_MOVE: GeneralResult = GeneralResult(0x11);
     pub(super) const NO_RESPONSE_FROM_USER: GeneralResult = GeneralResult(0x12);
-    pub(super) const HELP_REQUIRED: GeneralResult = GeneralResult(0x13);
 
     /// '0x': the command was performed (perhaps with a partial comprehension,
     /// missing information, ...).

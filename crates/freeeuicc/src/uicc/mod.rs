@@ -2,8 +2,8 @@
 //! card with the ISD-R (GSMA SGP.22) and the other native applications, and
 //! the file system of the enabled profile.
 //!
-//! Each interface (the terminal on the SIM contacts, the USB CCID host, BLE)
-//! has its own logical channels (`channel`) and STORE DATA reassembly
+//! Each interface (the terminal, the management hosts) has its own logical
+//! channels (`channel`) and STORE DATA reassembly
 //! (`isdr`); its private channel runs RFM scripts and the FileViews of Java
 //! Card applets (`rfm`).  [`Euicc::process_command`] parses a command and
 //! routes it (`dispatch`): to the Java Card applet selected on its channel
@@ -11,11 +11,10 @@
 //! card's commands: SELECT and STATUS (`select`), the files (`files`,
 //! `records`, `bertlv`), PINs and AUTHENTICATE ([`naa`]), GET IDENTITY
 //! ([`suci`]), the toolkit (`proactive`, [`stk`], [`ota`]), with the access
-//! conditions of [`access`].  T=0 (61xx / 6Cxx, GET RESPONSE) is
-//! [`crate::transport::t0`]'s.
+//! conditions of [`access`].  What a T=0 reader passes on (61xx / 6Cxx, GET
+//! RESPONSE) is [`crate::transport::apdu`]'s.
 
 pub(crate) mod access;
-pub(crate) mod aram;
 pub(crate) mod fs;
 pub(crate) mod naa;
 pub(crate) mod ota;
@@ -39,7 +38,6 @@ pub(crate) use bertlv::ObjectTag;
 #[cfg(any(javacard, test))]
 pub(crate) use rfm::FileViewContext;
 
-use crate::javacard::DataFetch;
 use crate::transport::Interface;
 use crate::uicc::fs::NodeId;
 use crate::Euicc;
@@ -48,14 +46,12 @@ use isdr::Store;
 use proactive::Proactive;
 use rfm::PrivateUse;
 
-/// The interfaces: the ISO 7816 terminal, the USB CCID host, BLE.
+/// The interfaces: the terminal and the management hosts.
 pub(crate) const EUICC_IFACES: usize = Interface::ALL.len();
 
 /// The ISD-R (GSMA SGP.22 2.2.1).
 pub(crate) const AID_ISDR: [u8; 16] =
     [0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x89, 0x00, 0x00, 0x01, 0x00];
-/// The GlobalPlatform ARA-M (Secure Element Access Control).
-pub(crate) const AID_ARAM: [u8; 9] = [0xA0, 0x00, 0x00, 0x01, 0x51, 0x41, 0x43, 0x4C, 0x00];
 /// The ECASD (GSMA SGP.22 2.2.2).
 pub(crate) const AID_ECASD: [u8; 16] =
     [0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x89, 0x00, 0x00, 0x02, 0x00];
@@ -89,11 +85,6 @@ pub(crate) struct State {
     pub(crate) interface: Interface,
     /// a TERMINAL PROFILE was received in this card session (the terminal's)
     terminal_profile_received: bool,
-    /// set by the T=0 engine while it runs a command whose case is not known
-    /// from its header (an applet's): receives the command data on demand
-    /// (procedure byte + Lc bytes), as a JCRE does in
-    /// APDU.setIncomingAndReceive().  Read by the Java Card runtime only.
-    pub(crate) data_fetch: Option<DataFetch>,
     channels: Channels,
     /// who runs commands on the private channel, if anyone
     private: Option<PrivateUse>,
@@ -110,7 +101,6 @@ impl Default for State {
         State {
             interface: Interface::Terminal,
             terminal_profile_received: false,
-            data_fetch: None,
             channels: Channels::default(),
             private: None,
             proactive: Proactive::default(),
@@ -151,6 +141,9 @@ impl Euicc {
                 c.transfer = None; // BER-TLV transfers belong to the previous file system
             }
         }
+        // the toolkit applets of the profile now presented: their menu, events and
+        // polling go to a terminal in its session (a card reset starts them anew)
+        self.stk_menu_changed();
     }
 
     /// The card reset of the current interface: its channels, and for the

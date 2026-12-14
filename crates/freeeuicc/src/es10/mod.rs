@@ -41,7 +41,8 @@ const PP_VERSION: [u8; 3] = [0x00, 0x00, 0x01];
 /// SGP.26 test eUICCs report it
 const TS102241_VERSION: [u8; 3] = [0x0C, 0x00, 0x00];
 /// sasAcreditationNumber
-const SAS_ACCREDITATION_NUMBER: &str = "ESP32-EUICC-TEST";
+/// The sasAccreditationNumber of the C core's vectors (the card's own: [`crate::Config`]).
+const C_SAS_ACCREDITATION_NUMBER: &str = "ESP32-EUICC-TEST";
 
 /// an ECDSA signature: r || s
 const SIGNATURE_LEN: usize = 64;
@@ -113,6 +114,9 @@ mod card_resource {
     pub(super) const FREE_VOLATILE_MEMORY: Tag = Tag(0x83);
     pub(super) const VOLATILE: u32 = 32 * 1024;
 }
+
+/// The UICCCapability bits of the Java Card runtime: dropped without it.
+const JAVACARD_CAPABILITIES: [u32; 2] = [14, 25]; // javacard, suciCalculatorApi
 
 /// The UICCCapability bits this card sets (SGP.22 5.7.8).
 const UICC_CAPABILITIES: [u32; 17] = {
@@ -494,9 +498,16 @@ impl Euicc {
         );
         b.put(card_resource::FREE_VOLATILE_MEMORY, &card_resource::VOLATILE.to_be_bytes());
         b.close(r);
-        let uicc_capability = UICC_CAPABILITIES.iter().fold(0, |mask, bit| mask | 1 << bit);
+        // without the Java Card runtime: no applets, so neither their APIs nor TS 102 241
+        let runtime = cfg!(javacard) || crate::c_compat(); // (the C core always set them)
+        let uicc_capability = UICC_CAPABILITIES
+            .iter()
+            .filter(|bit| runtime || !JAVACARD_CAPABILITIES.contains(bit))
+            .fold(0, |mask, bit| mask | 1 << bit);
         b.put_bits(info::UICC_CAPABILITY, uicc_capability, UICC_CAPABILITY_BITS);
-        b.put(info::TS102241_VERSION, &TS102241_VERSION);
+        if runtime {
+            b.put(info::TS102241_VERSION, &TS102241_VERSION);
+        }
         b.put(info::GLOBALPLATFORM_VERSION, &GLOBALPLATFORM_VERSION);
         let mut capabilities = [
             rsp_capability::CRL_SUPPORT,
@@ -518,7 +529,9 @@ impl Euicc {
             b.put_bits(info::FORBIDDEN_PROFILE_POLICY_RULES, PolicyRules::PPR1.into(), PPR_BITS);
         }
         b.put(info::PP_VERSION, &PP_VERSION);
-        b.put_str(info::SAS_ACCREDITATION_NUMBER, SAS_ACCREDITATION_NUMBER);
+        let sas =
+            if crate::c_compat() { C_SAS_ACCREDITATION_NUMBER } else { self.cfg.sas_accreditation_number.as_str() };
+        b.put_str(info::SAS_ACCREDITATION_NUMBER, sas);
         b.close(m);
     }
 
@@ -590,7 +603,7 @@ pub(crate) mod tests {
     use crate::platform::{plat, storage_get};
     use crate::tlv::Tag;
     use crate::transport::Interface;
-    use crate::uicc::fs::{FileType, NodeId};
+
     use alloc::boxed::Box;
     use alloc::collections::BTreeSet;
     use alloc::format;
@@ -824,23 +837,10 @@ pub(crate) mod tests {
                     crate::uicc::fs::erase(slot).unwrap();
                     plat().storage_write(&format!("p{slot}f"), &im).unwrap();
                 }
-                "DUMMY" => {
-                    assert!(e.fs.dummy && e.fs.slot.is_none(), "line {ln}: dummy profile presented");
-                    let mf = NodeId::from_index(e.fs.nodes.iter().position(|x| x.typ == FileType::Mf).unwrap());
-                    let adf = e.fs.find_adf(&[0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02]);
-                    for (j, (df, fid)) in [(Some(mf), 0x2FE2), (adf, 0x6F07), (adf, 0x6F78)].into_iter().enumerate() {
-                        let n = df.and_then(|df| e.fs.find_child(df, fid));
-                        assert_eq!(
-                            hex::encode(n.map_or(&[][..], |n| e.fs.content(n))),
-                            f[1 + j],
-                            "line {ln}: dummy {fid:04X}"
-                        );
-                    }
-                }
-                "IDS" => {
-                    let (iccid, imsi) = crate::rsp::profiles::dummy_ids();
-                    assert_eq!((iccid.as_str(), imsi.as_str()), (f[1], f[2]), "line {ln}");
-                }
+                // the C core's dummy profile with no profile enabled: this card presents
+                // the empty MF
+                "DUMMY" => assert!(e.fs.slot.is_none(), "line {ln}: no profile presented"),
+                "IDS" => {} // the dummy profile's ICCID and IMSI: no dummy profile here
                 x => panic!("line {ln}: unknown record {x}"),
             }
         }
@@ -853,7 +853,7 @@ pub(crate) mod tests {
     fn stalled_download_taken_over() {
         let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut e = fresh();
-        *e.rsp_session = Session::loading_for_test(Interface::Usb, plat().millis());
+        *e.rsp_session = Session::loading_for_test(Interface::HostA, plat().millis());
         e.uicc.interface = Interface::Terminal;
         assert_eq!(e.es10_dispatch(&[0xBF, 0x2E, 0x00], 256), Err(Sw::CONDITIONS_NOT_SATISFIED));
         crate::platform::testing::advance(BPP_STALL_MS - 1);
@@ -904,7 +904,10 @@ pub(crate) mod tests {
         assert_eq!(err, Some((Some(tid), Some(std::vec![4]))), "{}", hex::encode(&r));
         e.es10_dispatch(&[0xBF, 0x2E, 0x00], 256).unwrap();
         e.rsp_session.set_for_test("challenge", &challenge);
-        let r = e.es10_dispatch(&req, EUICC_RSP_BUF_SIZE).unwrap();
+        let r = {
+            let _c = crate::CCompat::on(); // the recorded answer is the C core's (its EUICCInfo2)
+            e.es10_dispatch(&req, EUICC_RSP_BUF_SIZE).unwrap()
+        };
         assert!(same(&want, Some(&r)), "{}", hex::encode(&r));
         e.rsp_session_reset();
     }

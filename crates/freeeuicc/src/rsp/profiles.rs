@@ -1,7 +1,6 @@
 //! The installed profiles and ES10c profile management (SGP.22 5.7.15 -
 //! 5.7.21): the profile slots, the persistent card state, the activation of
-//! the enabled profile's file system (or of the dummy profile, or of the
-//! empty MF), and ES10c GetProfilesInfo / EnableProfile / DisableProfile /
+//! the enabled profile's file system (or of the empty MF), and ES10c GetProfilesInfo / EnableProfile / DisableProfile /
 //! DeleteProfile / eUICCMemoryReset / SetNickname.
 //!
 //! Storage (byte-identical to the structs the C firmware wrote as raw bytes,
@@ -18,16 +17,14 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::apdu::Sw;
-use crate::crypto;
 use crate::es10::{build_response, finish_response, Es10Result};
 use crate::layout::{Reader, Writer};
 use crate::platform::{plat, storage_get};
-use crate::rsp::dummy_profile::DUMMY_UPP;
 use crate::rsp::notif::{NotificationEvent, SequenceNumber};
 use crate::rsp::{der, tag};
 use crate::tlv::{Tag, Tlv, TlvBuilder};
 use crate::transport::Interface;
-use crate::uicc::fs::{self, FileType};
+use crate::uicc::fs;
 use crate::{loge, logi, Euicc};
 
 /// Profile slots of the card
@@ -898,51 +895,6 @@ impl ProfileTable {
     }
 }
 
-/// The dummy profile's ICCID (19 digits) and IMSI (15 digits), fixed per
-/// board: digits from HMAC-SHA256 keyed with the MAC.  ICCID 89999, 13 digits
-/// and the Luhn digit; IMSI 001 01 (the test PLMN, which phones treat as a
-/// public network, unlike MCC 999) and 10 digits.  No network has its key: a
-/// test network rejects it as an unknown subscriber.
-pub(crate) fn dummy_ids() -> (String, String) {
-    const LABEL: &[u8] = b"esp32-euicc dummy profile ICCID/IMSI";
-    const ICCID_PREFIX: &[u8; 5] = b"89999";
-    const IMSI_PLMN: &[u8; 5] = b"00101";
-    let mut device = plat().device_id();
-    let h = crypto::hmac_sha256(&device.mac, LABEL, &[]);
-    let mut a = u64::from_be_bytes(h[..8].try_into().unwrap_or_default());
-    let mut b = u64::from_be_bytes(h[8..16].try_into().unwrap_or_default());
-    let mut iccid = [0u8; 19];
-    iccid[..ICCID_PREFIX.len()].copy_from_slice(ICCID_PREFIX);
-    for d in iccid[ICCID_PREFIX.len()..18].iter_mut() {
-        *d = b'0' + (a % 10) as u8;
-        a /= 10;
-    }
-    iccid[18] = luhn_digit(&iccid[..18]);
-    let mut imsi = [0u8; 15];
-    imsi[..IMSI_PLMN.len()].copy_from_slice(IMSI_PLMN);
-    for d in imsi[IMSI_PLMN.len()..].iter_mut() {
-        *d = b'0' + (b % 10) as u8;
-        b /= 10;
-    }
-    if let Some(uid) = device.unique_id.as_mut() {
-        uid.fill(0);
-    }
-    core::hint::black_box(&mut device);
-    // digits only: valid UTF-8
-    (iccid.iter().map(|&c| c as char).collect(), imsi.iter().map(|&c| c as char).collect())
-}
-
-/// The Luhn check digit of a digit string (ISO/IEC 7812-1): every second
-/// digit from the right doubled.
-fn luhn_digit(digits: &[u8]) -> u8 {
-    let mut sum = 0u32;
-    for (i, &c) in digits.iter().rev().enumerate() {
-        let d = u32::from(c - b'0');
-        sum += if i % 2 == 0 { (2 * d) / 10 + (2 * d) % 10 } else { d };
-    }
-    b'0' + ((10 - sum % 10) % 10) as u8
-}
-
 /// EnableProfile / DisableProfile request: (ProfileIdentifier, refreshFlag).
 /// The flag is a BOOLEAN: one content octet.
 fn parse_switch_request<'a>(req: &Tlv<'a>) -> Option<(Tlv<'a>, bool)> {
@@ -962,26 +914,6 @@ fn result_code(result: Result<(), ProfileError>) -> u32 {
 /// An ES10c response with its result code: `tag { [0] result }`
 fn result_response(max: usize, tag: Tag, result: Result<(), ProfileError>) -> Es10Result {
     build_response(max, tag, |b| b.put_uint(TAG_RESULT, result_code(result)))
-}
-
-/// The dummy profile's files personalized with the board's ICCID and IMSI
-/// (TS 102 221 13.2 EF.ICCID, 13.1 EF.DIR; TS 31.102 4.2.2 EF.IMSI, 4.2.15 EF.ACC).
-mod dummy_files {
-    pub(super) const ICCID: u16 = 0x2FE2;
-    pub(super) const DIR: u16 = 0x2F00;
-    pub(super) const IMSI: u16 = 0x6F07;
-    pub(super) const ACC: u16 = 0x6F78;
-    /// the USIM's AID (RID A000000087, application code 1002)
-    pub(super) const USIM_AID: [u8; 7] = [0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02];
-    /// EF.DIR record: application template `61 L 4F L AID`
-    pub(super) const TAG_APPLICATION_TEMPLATE: u8 = 0x61;
-    pub(super) const DIR_AID_OFFSET: usize = 4;
-    /// EF.IMSI: its length octet (8: 15 digits) and the first digit's low
-    /// nibble: odd parity, type IMSI
-    pub(super) const IMSI_LEN: u8 = 8;
-    pub(super) const IMSI_ODD_TYPE: u8 = 0x9;
-    /// a BCD nibble of no digit
-    pub(super) const BCD_FILLER: u8 = 0xF;
 }
 
 impl Euicc {
@@ -1010,76 +942,14 @@ impl Euicc {
         self.profiles.release(slot);
     }
 
-    /// The dummy profile is presented while no profile is enabled (SIM Toolkit menu on).
-    pub(crate) fn dummy_profile_wanted(&self) -> bool {
-        self.cfg.dummy_profile && self.stk_enabled()
-    }
-
-    /// Write the board's ICCID / IMSI (and EF.ACC) into the dummy's file system.
-    fn personalize_dummy(&mut self) {
-        use dummy_files::*;
-        let (iccid, imsi) = dummy_ids();
-        let (iccid, imsi) = (iccid.as_bytes(), imsi.as_bytes());
-        let digit = |c: u8| c - b'0';
-        let mf = self.fs.find(|x| x.typ == FileType::Mf);
-        if let Some(f) =
-            mf.and_then(|mf| self.fs.find_child(mf, ICCID)).filter(|&f| self.fs[f].size == ICCID_LEN as u32)
-        {
-            let p = self.fs.content_mut(f);
-            for (i, c) in p.iter_mut().enumerate().take(ICCID_LEN) {
-                // BCD, swapped nibbles, F padded
-                let hi = if 2 * i + 1 < iccid.len() { digit(iccid[2 * i + 1]) } else { BCD_FILLER };
-                *c = hi << 4 | digit(iccid[2 * i]);
-            }
-        }
-        let adf = self.fs.find_adf(&USIM_AID);
-        if let Some(f) =
-            adf.and_then(|adf| self.fs.find_child(adf, IMSI)).filter(|&f| self.fs[f].size > u32::from(IMSI_LEN))
-        {
-            let p = self.fs.content_mut(f);
-            if p.len() > IMSI_LEN as usize {
-                p[0] = IMSI_LEN;
-                p[1] = digit(imsi[0]) << 4 | IMSI_ODD_TYPE;
-                for i in 1..IMSI_LEN as usize {
-                    p[1 + i] = digit(imsi[2 * i]) << 4 | digit(imsi[2 * i - 1]);
-                }
-            }
-        }
-        // EF.DIR: only the USIM is there (the template's ISIM / CSIM records were not
-        // removed with them: a phone selecting that ISIM gets 6A82)
-        let dir = if crate::c_compat() { None } else { mf.and_then(|mf| self.fs.find_child(mf, DIR)) };
-        if let Some(d) = dir {
-            let record_len = self.fs[d].record_len as usize;
-            if record_len > 0 {
-                let p = self.fs.content_mut(d);
-                for r in p.chunks_mut(record_len) {
-                    let aid = DIR_AID_OFFSET..DIR_AID_OFFSET + USIM_AID.len();
-                    if r.len() >= aid.end && r[0] == TAG_APPLICATION_TEMPLATE && r[aid] != USIM_AID {
-                        r.fill(0xFF); // an unused record
-                    }
-                }
-            }
-        }
-        // EF.ACC: the access class is the last IMSI digit
-        if let Some(f) = adf.and_then(|adf| self.fs.find_child(adf, ACC)).filter(|&f| self.fs[f].size == 2) {
-            let acc: u16 = 1 << digit(imsi[imsi.len() - 1]);
-            let p = self.fs.content_mut(f);
-            if p.len() == 2 {
-                p.copy_from_slice(&acc.to_be_bytes());
-            }
-        }
-    }
-
-    /// Activate the file system of the enabled profile (or the dummy
-    /// profile, or the empty MF).
+    /// Activate the file system of the enabled profile (or the empty MF).
     pub(crate) fn activate_profile_fs(&mut self) {
         let enabled = self.profiles.enabled();
-        self.fs.dummy = false;
         if !self.fs.nodes.is_empty() && self.fs.dirty {
             self.flush();
         }
         // saved: the old image goes before the new one is read, so that only one is in RAM
-        // at a time (a failed load falls back to the dummy below, not to the old profile)
+        // at a time (a failed load falls back to the empty MF below, not to the old profile)
         self.fs.unload();
         if let Some(slot) = enabled {
             match fs::read(slot) {
@@ -1094,18 +964,6 @@ impl Euicc {
                 Err(_) => loge!("cannot load file system of profile {}", slot),
             }
         }
-        // no profile: the dummy (a USIM, so that phones offer the SIM Toolkit
-        // menu), kept in RAM only (without a slot, it is never written back)
-        if self.dummy_profile_wanted() {
-            if let Ok(im) = crate::saip::build_fs(&DUMMY_UPP, None) {
-                self.fs.activate(im, None);
-                self.fs.dummy = true;
-                self.personalize_dummy();
-                self.file_system_changed();
-                logi!("no profile enabled: dummy profile presented (SIM Toolkit menu)");
-                return;
-            }
-        }
         if let Ok(im) = self.empty_file_system() {
             self.fs.activate(im, None);
         }
@@ -1113,24 +971,11 @@ impl Euicc {
         logi!("no profile active");
     }
 
-    /// The menu was turned on/off: present or remove the dummy (REFRESH if a
-    /// phone uses the card).
-    pub(crate) fn dummy_profile_changed(&mut self) {
-        if self.profiles.enabled().is_some() || self.fs.dummy == self.dummy_profile_wanted() {
-            return;
-        }
-        if self.terminal_profile_received() && self.terminal_active() {
-            self.request_refresh(); // swapped at the reset (card_reset)
-        } else {
-            self.activate_profile_fs();
-        }
-    }
-
     /// Switch the presented file system now, or via REFRESH at the next reset.
     fn apply_profile_change(&mut self, refresh: bool) {
         let _ = self.profiles.save_state(); // (logged)
 
-        // a switch requested over USB/BLE while a phone uses the card must not
+        // a switch requested on a host interface while a terminal uses the card must not
         // change the files under the phone: ask it to reset via REFRESH
         let mut refresh = refresh;
         if self.command_interface() != Interface::Terminal {
@@ -1329,7 +1174,7 @@ impl Euicc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::es10::tests::{boot, fresh, RSP_LOCK};
+    use crate::es10::tests::{fresh, RSP_LOCK};
     use crate::tlv::Tag;
     use alloc::boxed::Box;
 
@@ -1450,8 +1295,6 @@ mod tests {
     #[test]
     fn keys_and_tag_lists() {
         assert_eq!(RECORD_HEADER_SIZE, 134);
-        assert_eq!(luhn_digit(b"899990000000000000"), b'6'); // the dummy template's ICCID
-        assert_eq!(luhn_digit(b"7992739871"), b'3');
         assert_eq!(profile_key(SlotId(3), SlotRecord::Metadata), "p3m");
         assert_eq!(profile_key(SlotId(0), SlotRecord::AkaJournal), "p0q");
         assert_eq!(SlotId::try_from(7).map(SlotId::index), Ok(7));
@@ -1473,13 +1316,9 @@ mod tests {
         let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let e = fresh();
         assert_eq!(e.profiles.enabled(), None);
-        assert!(e.fs.dummy && e.dummy_profile_wanted());
         assert!(!e.profiles.any_used() && !e.profiles.operational_installed(None));
-        // without the dummy profile: the empty MF
-        let mut e = boot();
-        e.cfg.dummy_profile = false;
-        e.activate_profile_fs();
-        assert!(!e.fs.dummy && e.fs.slot.is_none() && !e.fs.is_empty());
+        // no profile enabled: the empty MF
+        assert!(e.fs.slot.is_none() && !e.fs.is_empty());
         // the default SM-DP+ of the configuration, at most 255 bytes
         plat().storage_erase("st").unwrap();
         let mut e = Box::<Euicc>::default();

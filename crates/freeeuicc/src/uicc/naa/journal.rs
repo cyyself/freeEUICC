@@ -154,11 +154,9 @@ mod tests {
     #[test]
     fn journal_apply() {
         crate::platform::testing::init();
-        let upp = std::fs::read(alloc::format!(
-            "{}/../../testdata/TS48v5_SAIP2.3_NoBERTLV.der",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
+        let upp =
+            std::fs::read(alloc::format!("{}/../../testdata/TS48v5_SAIP2.3_NoBERTLV.der", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
         let mut e = Euicc::default();
         let slot = SlotId::new(7).unwrap();
         e.fs.activate(crate::saip::build_fs(&upp, None).unwrap(), Some(slot));
@@ -211,11 +209,9 @@ mod tests {
     /// The journal of a file system: the accepted SQNs of each NAA and the count.
     #[test]
     fn journal_layout() {
-        let upp = std::fs::read(alloc::format!(
-            "{}/../../testdata/TS48v5_SAIP2.3_NoBERTLV.der",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
+        let upp =
+            std::fs::read(alloc::format!("{}/../../testdata/TS48v5_SAIP2.3_NoBERTLV.der", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
         let mut fs = crate::saip::build_fs(&upp, None).unwrap();
         let aka = fs.find(|x| x.typ == FileType::Internal && x.fid == FID_INT_AKA).unwrap();
         fs.content_mut(aka)[AkaParams::OFF_SQN..AkaParams::OFF_SQN + 6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);

@@ -10,8 +10,8 @@ fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let jc = Path::new(&dir).join("../../rjcvm/src/jc");
     println!("cargo::rerun-if-changed={}", jc.display());
-    println!("cargo::rerun-if-env-changed=EUICC_NO_JAVACARD");
-    if jc.join("mod.rs").is_file() && std::env::var_os("EUICC_NO_JAVACARD").is_none() {
+    println!("cargo::rerun-if-env-changed=FREEEUICC_NO_JAVACARD");
+    if jc.join("mod.rs").is_file() && std::env::var_os("FREEEUICC_NO_JAVACARD").is_none() {
         println!("cargo::rustc-cfg=javacard");
     }
 }

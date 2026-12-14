@@ -1,11 +1,14 @@
-//! SGP.22 eUICC core with the SGP.26 test credentials: UICC / USIM / ISIM,
-//! Remote SIM Provisioning (ES10), OTA (SCP80, RFM, RAM), the SIM Toolkit menu,
-//! a Java Card VM for profile applets, and the transports (T=0, USB CCID, BLE).
+//! A standard eUICC in software: the UICC (ETSI TS 102 221) with USIM and
+//! ISIM, Remote SIM Provisioning (GSMA SGP.22: the ISD-R and ES10), the
+//! profile packages (TCA eUICC Profile Package), OTA (ETSI TS 102 225 / 226:
+//! SCP80, RFM, RAM), the SIM Toolkit for profile applets (ETSI TS 102 223 /
+//! 102 241) and a Java Card runtime for them, at the APDU level of the card's
+//! interfaces ([`transport`]).  An eUICC identity of the SGP.26 test PKI is
+//! built in.
 //!
-//! `no_std` + `alloc`; everything platform dependent goes through
-//! [`platform::Platform`].  The stored data formats are those of the C
-//! firmware this core replaced, so a board keeps its profiles across the
-//! switch.
+//! `no_std` + `alloc`, and no platform code: randomness, storage, time and
+//! the log go through [`platform::Platform`], which the user of the crate
+//! implements.
 #![no_std]
 #![allow(clippy::too_many_arguments)]
 
@@ -19,7 +22,6 @@ pub(crate) mod layout;
 pub mod platform;
 pub(crate) mod tlv;
 
-pub mod ble;
 pub mod card;
 pub(crate) mod es10;
 pub(crate) mod rsp;
@@ -32,9 +34,16 @@ pub const HAS_JAVACARD: bool = cfg!(javacard);
 /// the hooks into the Java Card runtime (the `rjcvm` crate) and the card as its host
 pub(crate) mod javacard;
 
+pub use crypto::Curve;
 /// the log macros of the core (`loge!` .. `logd!`)
 pub(crate) use platform::{logd, loge, logi, logw};
 pub use rsp::profiles::EUICC_MAX_PROFILES;
+
+/// The eUICC identity: the types of [`Euicc::identity_begin`] and the calls
+/// after it.
+pub mod identity {
+    pub use crate::rsp::identity::{CertKind, IdentityError, ProvisioningField, SetProblem};
+}
 
 // The C core's test vectors (images, FCPs, sessions, toolkit natives) were recorded
 // with some of its behaviour that this core corrects (review 2026-11-26: GFM EFs
@@ -79,83 +88,21 @@ pub(crate) fn c_compat() -> bool {
     }
 }
 
-/// The items of the SIM Toolkit menu, a set of flags ([`Config::stk_menu`]);
-/// empty: no menu.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StkMenu(u8);
-
-impl StkMenu {
-    /// No menu.
-    pub const NONE: StkMenu = StkMenu(0);
-    /// "Switch profile": the installed profiles.
-    pub const PROFILES: StkMenu = StkMenu(0x01);
-    /// "Bluetooth": the BLE settings.
-    pub const BLE: StkMenu = StkMenu(0x02);
-    /// "Debug": the platform's APDU trace and Wi-Fi ([`platform::Platform::trace_state`],
-    /// [`platform::Platform::wifi_state`]), if it has them.
-    pub const DEBUG: StkMenu = StkMenu(0x04);
-
-    /// The menu of these bits (`PROFILES` 0x01, `BLE` 0x02, `DEBUG` 0x04).
-    pub const fn from_bits(bits: u8) -> StkMenu {
-        StkMenu(bits)
-    }
-
-    /// The bits of the menu.
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    /// Every item of `items` is in the menu.
-    pub(crate) const fn contains(self, items: StkMenu) -> bool {
-        self.0 & items.0 == items.0
-    }
-
-    /// No menu.
-    pub(crate) const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-impl core::ops::BitOr for StkMenu {
-    type Output = StkMenu;
-
-    fn bitor(self, other: StkMenu) -> StkMenu {
-        StkMenu(self.0 | other.0)
-    }
-}
-
 /// The build configuration of the card.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// TA1 of the ATR: the Fi and Di offered (ISO/IEC 7816-3 8.3)
-    pub ta1: u8,
-    /// The ATR of the SIM contacts offers T=1 as well as T=0 (the terminal
-    /// chooses with a PPS).
-    pub t1: bool,
-    /// TA of T=15 in the ATR: the class indicator (clock stop, voltage
-    /// classes; ETSI TS 102 221)
-    pub class_indicator: u8,
+    /// The answer to reset the platform's transport gives (the core does not
+    /// interpret it).
+    pub atr: alloc::vec::Vec<u8>,
     /// UICC characteristics byte of the MF FCP (tag 80 inside A5)
     pub uicc_char: u8,
     /// The root SM-DS address.
     pub root_ds_address: alloc::string::String,
     /// The initial default SM-DP+ address.
     pub default_dp_address: alloc::string::String,
-    /// ARA-M: certificate hashes (hex, comma separated), "*" (all apps), "community"
-    pub aram_hashes: alloc::string::String,
-    /// BLE: 6 hex digits of the BT address for the default names
-    pub ble_address_suffix: alloc::string::String,
-    /// BLE: the protocol advertised until one is chosen
-    pub ble_default_protocol: ble::Proto,
-    /// The SIM Toolkit menu (empty: no menu).
-    pub stk_menu: StkMenu,
-    /// Present the dummy profile while no profile is enabled (only with the menu on).
-    pub dummy_profile: bool,
-    /// BLE transmit power levels of the radio (dBm, ascending; empty: no
-    /// transmit power setting)
-    pub ble_tx_dbm: alloc::vec::Vec<i8>,
-    /// The default transmit power level (dBm).
-    pub ble_tx_dbm_default: i8,
+    /// The sasAccreditationNumber of EUICCInfo2 (SGP.22 5.7.8): the SAS
+    /// accreditation of the eUICC's production site.
+    pub sas_accreditation_number: alloc::string::String,
     /// PIN / PUK checks spend the attempt first: the retry counter is decremented and
     /// stored before the value is compared, and restored when it matches.  A power cut
     /// at any point can then not give a wrong attempt back (one storage write per
@@ -163,25 +110,14 @@ pub struct Config {
     pub pin_counter_first: bool,
 }
 
-/// The transmit power levels of the ESP32-S3 controller (dBm).
-pub const ESP32S3_TX_DBM: [i8; 16] = [-24, -21, -18, -15, -12, -9, -6, -3, 0, 3, 6, 9, 12, 15, 18, 20];
-
 impl Default for Config {
     fn default() -> Self {
         Config {
-            ta1: 0x96,                                 // Fi=512, Di=32
-            t1: true,                                  // T=0 and T=1 offered
-            class_indicator: 0x02,                     // class B (3 V) only, clock stop not supported
+            atr: card::ATR.to_vec(),
             uicc_char: 0x20,                           // clock stop not allowed, class B
             root_ds_address: "lpa.ds.gsma.com".into(), // as commercial SGP.26 test eUICCs
             default_dp_address: "".into(),
-            aram_hashes: "*,community".into(), // all apps (OMAPI), the open LPA apps' keys
-            ble_address_suffix: "".into(),
-            ble_default_protocol: ble::Proto::NineEsim, // unless the firmware sets one
-            stk_menu: StkMenu::PROFILES | StkMenu::BLE,
-            dummy_profile: true,
-            ble_tx_dbm: ESP32S3_TX_DBM.to_vec(),
-            ble_tx_dbm_default: -24, // the lowest: the card sits next to the phone
+            sas_accreditation_number: "FREEEUICC-TEST".into(),
             pin_counter_first: false,
         }
     }
@@ -199,21 +135,16 @@ pub struct Euicc {
     pub(crate) uicc: alloc::boxed::Box<uicc::State>,
     pub(crate) naa: uicc::naa::State,
     pub(crate) access: uicc::access::State,
-    pub(crate) aram: uicc::aram::State,
     pub(crate) profiles: alloc::boxed::Box<rsp::profiles::ProfileTable>,
     pub(crate) notif: rsp::notif::Notifications,
     pub(crate) rsp_session: alloc::boxed::Box<es10::Session>,
     pub(crate) download: es10::Download,
     pub(crate) ota: uicc::ota::State,
     pub(crate) stk: uicc::stk::State,
-    /// The BLE settings (the firmware's BLE service reads and changes them).
-    pub blecfg: alloc::boxed::Box<ble::SettingsStore>,
     #[cfg(javacard)]
     pub(crate) jc: javacard::Slot,
     /// GET RESPONSE contexts of the interfaces (T=0 reader semantics)
-    pub(crate) t0: transport::t0::State,
-    /// a terminal is active on the SIM contacts
+    pub(crate) responses: transport::apdu::State,
+    /// a terminal session is going on (the terminal interface is in use)
     pub(crate) terminal_active: bool,
-    /// the T=0 lazy-receive hook of the command being processed
-    pub(crate) fetch: card::FetchSlot,
 }

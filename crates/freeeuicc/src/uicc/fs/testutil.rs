@@ -3,7 +3,7 @@
 //! testdata/README.md).
 
 use super::*;
-use crate::platform::{DeviceId, Level, Platform, RandomError, StorageError};
+use crate::platform::{Level, Platform, RandomError, StorageError};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -15,9 +15,6 @@ pub(crate) fn testdata(name: &str) -> String {
 
 /// A profile package of host/testdata.
 pub(crate) fn package(name: &str) -> Vec<u8> {
-    if name == "dummy" {
-        return crate::rsp::dummy_profile::DUMMY_UPP.to_vec();
-    }
     let p = format!("{}/../../testdata/{}.der", env!("CARGO_MANIFEST_DIR"), name);
     std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
 }
@@ -127,9 +124,6 @@ impl Platform for TestPlat {
     }
     fn millis(&self) -> u32 {
         0
-    }
-    fn device_id(&self) -> DeviceId {
-        DeviceId::default()
     }
     fn log(&self, _level: Level, _args: core::fmt::Arguments<'_>) {}
 }

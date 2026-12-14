@@ -7,7 +7,7 @@ use core::ops::RangeInclusive;
 
 use super::channel::{App, ChannelId};
 use super::command::Command;
-use super::{AID_ARAM, AID_ECASD, AID_ISD, AID_ISDR};
+use super::{AID_ECASD, AID_ISD, AID_ISDR};
 use crate::apdu::{CmdResult, Ins, Response, Sw};
 use crate::tlv::{self, Tag, TlvBuilder};
 use crate::uicc::fs::{self, FileType, NodeId};
@@ -141,13 +141,10 @@ pub(super) fn names_aid(partial: &[u8], aid: &[u8]) -> bool {
 }
 
 /// The native application SELECT by this AID reaches: the ISD-R (its full
-/// AID only, like commercial eUICCs), the ARA-M (partial), the ECASD, the
-/// ISD; with its AID.
+/// AID only, like commercial eUICCs), the ECASD, the ISD; with its AID.
 fn native_application(aid: &[u8]) -> Option<(App, &'static [u8])> {
     if aid == AID_ISDR {
         Some((App::IsdR, &AID_ISDR))
-    } else if names_aid(aid, &AID_ARAM) {
-        Some((App::AraM, &AID_ARAM))
     } else if aid == AID_ECASD {
         Some((App::Ecasd, &AID_ECASD))
     } else if aid == AID_ISD {
@@ -347,7 +344,6 @@ impl Euicc {
             App::Adf(adf) => Some(self.fs.node(adf).map_or(&[][..], |n| n.aid())),
             App::IsdR => Some(&AID_ISDR),
             App::Ecasd => Some(&AID_ECASD),
-            App::AraM => Some(&AID_ARAM),
             App::Isd => Some(&AID_ISD),
             App::Applet(_) => None,
         };
@@ -378,7 +374,6 @@ impl Euicc {
         self.adf_session_end(channel); // the ADF's session ends with another application
         let c = self.uicc.channel_mut(channel);
         c.app = app;
-        c.aram_rules = None; // the ARA-M selected again: a new transfer of its rules
         if app == App::IsdR {
             self.uicc.stores[channel.interface.index()].reset_channel(channel); // a command collected there ends
         }

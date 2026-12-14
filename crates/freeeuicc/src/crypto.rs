@@ -20,7 +20,7 @@ use crate::tlv::{Tag, Tlv, TlvIter};
 /// The elliptic curves of SGP.22 (2.6.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i8)]
-pub(crate) enum Curve {
+pub enum Curve {
     NistP256 = 0,
     BrpP256 = 1,
 }
@@ -413,31 +413,6 @@ pub(crate) fn aes_ctr(key: &[u8; 16], icb: &[u8; 16], data: &mut [u8]) {
     }
 }
 
-/// AES-128-CCM with a 12-byte nonce and a 4-byte tag: ciphertext || tag
-pub(crate) fn aes_ccm_seal(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> Vec<u8> {
-    use ccm::aead::{AeadInOut, KeyInit as _};
-    type C = ccm::Ccm<aes::Aes128, ccm::consts::U4, ccm::consts::U12>;
-    let c = C::new_from_slice(key).expect("16-byte key");
-    let mut buf = pt.to_vec();
-    let tag = c.encrypt_inout_detached(nonce.into(), aad, buf.as_mut_slice().into()).expect("CCM lengths");
-    buf.extend_from_slice(&tag);
-    buf
-}
-
-/// The plaintext of ciphertext || tag, None if the tag does not verify.
-pub(crate) fn aes_ccm_open(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
-    use ccm::aead::{AeadInOut, KeyInit as _};
-    type C = ccm::Ccm<aes::Aes128, ccm::consts::U4, ccm::consts::U12>;
-    if ct.len() < 4 {
-        return None;
-    }
-    let c = C::new_from_slice(key).expect("16-byte key");
-    let (body, tag) = ct.split_at(ct.len() - 4);
-    let mut buf = body.to_vec();
-    c.decrypt_inout_detached(nonce.into(), aad, buf.as_mut_slice().into(), tag.try_into().ok()?).ok()?;
-    Some(buf)
-}
-
 // ------------------------------------------------------------------ DES
 
 /// DES (8-byte key) or 3DES (16 or 24 bytes) CBC with a zero IV, in place.
@@ -588,11 +563,6 @@ mod tests {
         assert_ne!(&d, b"12345678abcdefgh");
         assert_eq!(des_cbc(&h("0123456789abcdeffedcba9876543210"), false, &mut d), Ok(()));
         assert_eq!(&d, b"12345678abcdefgh");
-        let n = [7u8; 12];
-        let ct = aes_ccm_seal(&k, &n, b"aad", b"hello");
-        assert_eq!(ct.len(), 9);
-        assert_eq!(aes_ccm_open(&k, &n, b"aad", &ct).unwrap(), b"hello");
-        assert!(aes_ccm_open(&k, &n, b"aaD", &ct).is_none());
     }
 
     #[test]

@@ -5,7 +5,6 @@
 
 use alloc::vec::Vec;
 
-use super::aram::RulesTransfer;
 use super::bertlv::Transfer;
 use super::command::{Cla, Command};
 use super::State;
@@ -47,8 +46,6 @@ pub(super) enum App {
     IsdR,
     /// the ECASD (GSMA SGP.22)
     Ecasd,
-    /// the ARA-M (GlobalPlatform Secure Element Access Control)
-    AraM,
     /// the ISD (the GlobalPlatform card manager)
     Isd,
     /// a Java Card applet of the profile
@@ -80,23 +77,12 @@ pub(super) struct Channel {
     /// proprietary commands answer '6999' until the next SELECT (as the
     /// commercial reference card)
     pub(super) select_refused: bool,
-    /// the ARA-M rules still to send (GET DATA [Next])
-    pub(super) aram_rules: Option<RulesTransfer>,
 }
 
 impl Channel {
     /// A closed channel at `df` with nothing else selected.
     pub(super) fn new(df: NodeId) -> Channel {
-        Channel {
-            open: false,
-            app: App::None,
-            df,
-            ef: None,
-            record: None,
-            transfer: None,
-            select_refused: false,
-            aram_rules: None,
-        }
+        Channel { open: false, app: App::None, df, ef: None, record: None, transfer: None, select_refused: false }
     }
 
     /// An open channel at `df` with no application.
@@ -233,7 +219,7 @@ impl Euicc {
                 };
                 let mf = self.mf();
                 let issuing = self.uicc.channel(channel).app;
-                self.t0.clear_channel(interface, new.number()); // no answer of an earlier use waits on it
+                self.responses.clear_channel(interface, new.number()); // no answer of an earlier use waits on it
                 let opened = self.uicc.channel_mut(new);
                 *opened = Channel::opened(mf);
                 match issuing {
@@ -260,10 +246,9 @@ impl Euicc {
                 self.adf_session_end(closed); // closing the channel ends its application session
                 let c = self.uicc.channel_mut(closed);
                 c.transfer = None;
-                c.aram_rules = None;
                 c.open = false;
                 self.uicc.stores[interface.index()].reset_channel(closed); // and its STORE DATA blocks
-                self.t0.clear_channel(interface, closed.number()); // and the answer waiting for GET RESPONSE
+                self.responses.clear_channel(interface, closed.number()); // and the answer waiting for GET RESPONSE
                 Ok(Response::ok(Vec::new()))
             }
             _ => Err(Sw::INCORRECT_P1P2),

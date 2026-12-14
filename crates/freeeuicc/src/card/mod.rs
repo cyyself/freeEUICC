@@ -1,9 +1,7 @@
-//! The top level of the card: start-up, card reset and ATR, the host
-//! management interfaces (USB CCID, BLE) with their own channels, storage
-//! flushing, status, factory reset, and the interfaces the transport engines
-//! use ([`T0Card`], [`CardPort`]).
+//! The top level of the card: start-up, the interfaces (APDUs in and out,
+//! each with its own channels and GET RESPONSE state), card reset and ATR,
+//! storage flushing, status and factory reset.
 
-pub mod console;
 pub(crate) mod selftest;
 pub(crate) mod selftest_profile;
 
@@ -13,62 +11,27 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::apdu::Response;
-use crate::javacard::NotReceived;
 use crate::platform::{plat, Hex};
-use crate::transport::t0::{self, CommandData, DataFetch, Header, T0Card};
-use crate::transport::t1;
-use crate::transport::{CardPort, Interface};
+use crate::transport::apdu::{self, ApduCard};
+use crate::transport::Interface;
 use crate::{logd, loge, logi, logw, Config, Euicc};
 
 /// Changes to the file systems are written this long after the first one.
 pub(crate) const FLUSH_DELAY_MS: u32 = 3000;
 
-/// The historical bytes of the ATR (ISO/IEC 7816-4 8.1.1): category '80'
-/// (COMPACT-TLV objects follow), card service data 'E0' (selection by full and
-/// partial DF name, BER-TLV objects in EF.DIR), card capabilities 'FE 21 1F',
-/// status indicator '9000'.
-const HISTORICAL_BYTES: [u8; 10] = [0x80, 0x31, 0xE0, 0x73, 0xFE, 0x21, 0x1F, 0x82, 0x90, 0x00];
-/// TS: direct convention (ISO/IEC 7816-3 8).
-const TS_DIRECT: u8 = 0x3B;
-/// T0: TA1 and TD1 follow; the low nibble is the number of historical bytes.
-const T0_TA1_TD1: u8 = 0x90;
-/// TD1: TD2 follows, protocol T=0 (the first offered: the protocol without a PPS).
-const TD1_TD2_T0: u8 = 0x80;
-/// TD2 of the ATR with T=1: TA3, TB3 and TD3 follow, T=1 (TA3 the IFSC, TB3
-/// BWI and CWI; no TC3: the LRC).
-const TD2_TA3_TB3_TD3_T1: u8 = 0xB1;
-/// The last TD: TA and TB follow, T=15 (global interface bytes: the class
-/// indicator, the eUICC byte).
-const TD_TA_TB_T15: u8 = 0x3F;
-/// TB of T=15: b8 'eUICC-related functions supported' (ETSI TS 102 221).
-const TB_EUICC: u8 = 0x82;
+/// The answer to reset of [`Config::atr`]'s default: T=0 (TA1 = '96': F = 512,
+/// D = 32 offered), then T=15 with the class indicator '02' (class B, clock
+/// stop not supported) and TB '82' (eUICC-related functions supported, ETSI
+/// TS 102 221 6.3.3), the historical bytes (ISO/IEC 7816-4 8.1.1: category
+/// '80', card service data 'E0', card capabilities 'FE 21 1F', status
+/// '9000') and TCK.
+pub const ATR: [u8; 18] =
+    [0x3B, 0x9A, 0x96, 0x80, 0x3F, 0x02, 0x82, 0x80, 0x31, 0xE0, 0x73, 0xFE, 0x21, 0x1F, 0x82, 0x90, 0x00, 0xC3];
 
 /// Storage keys of other modules that the factory reset erases: the Java
-/// Card runtime's state, the SIM Toolkit menu setting, the card state.
+/// Card runtime's state, the card state.
 const KEY_JAVACARD_STATE: &str = "jcs";
-const KEY_STK: &str = "stk";
 const KEY_CARD_STATE: &str = "st";
-
-/// The T=0 engine's lazy-receive hook of the command being processed (see
-/// [`DataFetch`]), reachable by the Java Card runtime while that command
-/// runs.
-#[derive(Default)]
-pub(crate) struct FetchSlot(Option<*mut (dyn DataFetch + 'static)>);
-
-// SAFETY: the pointer is only set for the duration of one `process_apdu` call
-// on the task that owns the card.
-unsafe impl Send for FetchSlot {}
-
-/// The Java Card runtime's way to the T=0 engine's [`DataFetch`].
-fn fetch_trampoline(e: &mut Euicc, buf: &mut [u8]) -> Result<(), NotReceived> {
-    match e.fetch.0 {
-        // SAFETY: set by `T0Card::process_apdu` from a `&mut dyn DataFetch` that
-        // outlives the call, cleared before it returns; the object is the
-        // transport, not part of the card.
-        Some(p) => unsafe { (*p).fetch(buf) }.map_err(|_| NotReceived),
-        None => Err(NotReceived),
-    }
-}
 
 impl Euicc {
     /// A card with the build configuration, its persistent state loaded and
@@ -83,11 +46,6 @@ impl Euicc {
         #[cfg(javacard)]
         rjcvm::set_log(crate::javacard::log_to_core); // the runtime's log lines into the core's
         self.identity.load(); // credential sets and EID: provisioned or SGP.26
-        let (levels, default) = (self.cfg.ble_tx_dbm.clone(), self.cfg.ble_tx_dbm_default);
-        self.blecfg.set_tx_levels(&levels, default.into());
-        let suffix = self.cfg.ble_address_suffix.clone();
-        self.blecfg.init((!suffix.is_empty()).then_some(suffix.as_str()), self.cfg.ble_default_protocol);
-        self.stk_init();
         self.rsp_session_reset();
         self.profiles.load(&self.cfg.default_dp_address);
         self.profiles.convert_storage();
@@ -96,28 +54,22 @@ impl Euicc {
         self.jc_load_state();
         self.activate_profile_fs();
         self.reset_card_session();
-        self.t0.alloc();
-        let iface = self.interface();
-        self.t0.clear(iface);
+        self.responses.alloc();
+        self.responses.clear(Interface::Terminal);
         logi!("eUICC ready, EID {}", Hex(&self.identity.eid()));
     }
 
-    /// RST on the SIM contacts.  Activates a different file system if the
-    /// enabled profile changed (REFRESH) or the dummy profile is wanted / no
-    /// longer wanted.
+    /// A card reset: a new session of the terminal interface.  Activates
+    /// another file system if the enabled profile changed (REFRESH).
     pub fn card_reset(&mut self) {
         let enabled = self.profiles.enabled();
-        if self.fs.slot != enabled
-            || self.fs.is_empty()
-            || (enabled.is_none() && self.fs.dummy != self.dummy_profile_wanted())
-        {
+        if self.fs.slot != enabled || self.fs.is_empty() {
             self.profiles.clear_refresh_pending();
             self.activate_profile_fs();
         }
         self.reset_card_session();
-        let iface = self.interface();
-        self.t0.clear(iface);
-        // an RSP session (and a download) of the contacts' terminal ends with its reset
+        self.responses.clear(Interface::Terminal);
+        // an RSP session (and a download) of the terminal ends with its reset
         if self.rsp_session.interface() == Some(Interface::Terminal) {
             if self.download.in_progress() {
                 logw!("card reset during profile download: aborted");
@@ -126,31 +78,9 @@ impl Euicc {
         }
     }
 
-    /// The ATR of the SIM contacts: T=0, T=1 if the build offers it
-    /// ([`Config::t1`]), T=15 with the class indicator, eUICC functions
-    /// supported.
+    /// The answer to reset ([`Config::atr`]).
     pub fn atr(&self) -> Vec<u8> {
-        self.build_atr(self.cfg.t1)
-    }
-
-    /// The ATR the host interfaces (USB CCID, BLE, the console) give: T=0 only,
-    /// as their readers do.
-    pub fn host_atr(&self) -> Vec<u8> {
-        self.build_atr(false)
-    }
-
-    fn build_atr(&self, t1: bool) -> Vec<u8> {
-        let mut atr = Vec::with_capacity(11 + HISTORICAL_BYTES.len());
-        atr.extend_from_slice(&[TS_DIRECT, T0_TA1_TD1 | HISTORICAL_BYTES.len() as u8, self.cfg.ta1, TD1_TD2_T0]);
-        if t1 {
-            atr.extend_from_slice(&[TD2_TA3_TB3_TD3_T1, t1::IFSC, t1::TB_BWI_CWI]);
-        }
-        atr.extend_from_slice(&[TD_TA_TB_T15, self.cfg.class_indicator, TB_EUICC]);
-        atr.extend_from_slice(&HISTORICAL_BYTES);
-        // TCK: the XOR of T0 to the last historical byte
-        let tck = atr[1..].iter().fold(0, |a, b| a ^ b);
-        atr.push(tck);
-        atr
+        self.cfg.atr.clone()
     }
 
     /// Write the active file system to storage if it changed.
@@ -159,7 +89,7 @@ impl Euicc {
             return;
         }
         let Some(slot) = self.fs.slot else {
-            self.fs.dirty = false; // the dummy / empty file system lives in RAM only
+            self.fs.dirty = false; // the empty file system lives in RAM only
             return;
         };
         if self.fs.store(slot).is_err() {
@@ -178,8 +108,7 @@ impl Euicc {
         }
     }
 
-    /// The next [`Euicc::tick`] writes to storage (a T=0 terminal session then
-    /// needs NULL procedure bytes while it runs, see the firmware's card task).
+    /// The next [`Euicc::tick`] writes to storage (which may take a while).
     pub fn flush_due(&self) -> bool {
         self.fs.dirty && plat().millis().wrapping_sub(self.fs.dirty_ms) > FLUSH_DELAY_MS
     }
@@ -229,22 +158,18 @@ impl Euicc {
         self.jc_tk_erase();
         self.jc_access_erase();
         self.jc_load_state(); // nothing stored any more: empties the Java Card runtime
-        self.blecfg.reset(); // BLE protocol / name / password: back to the defaults
-        let _ = plat().storage_erase(KEY_STK); // SIM Toolkit menu: back on
         self.crl.erase();
-        self.stk_init();
-        let _ = self.set_aram_hashes(""); // ARA-M: back to the build default
         let _ = plat().storage_erase(KEY_CARD_STATE);
         self.fs.dirty = false;
         self.profiles.load(&self.cfg.default_dp_address);
         self.activate_profile_fs();
         self.rsp_session_reset();
-        self.reset_host_interface(Interface::Usb);
-        self.reset_host_interface(Interface::Ble);
+        self.reset_interface(Interface::HostA);
+        self.reset_interface(Interface::HostB);
         logi!("factory reset done");
     }
 
-    // ------------------------------------------------------ host interfaces
+    // ------------------------------------------------------------ interfaces
 
     /// Run `f` with `iface` as the interface of the current command.
     fn on_interface<R>(&mut self, iface: Interface, f: impl FnOnce(&mut Euicc) -> R) -> R {
@@ -254,21 +179,20 @@ impl Euicc {
         r
     }
 
-    /// One command APDU on a host interface (USB, BLE), with T=0 reader
-    /// semantics (61xx / 6Cxx), each interface with its own channels: the
-    /// response APDU, at most `max` bytes ('6F00' if it does not fit).  None
-    /// for the terminal's interface, or if `max` has no room for SW1 SW2.
-    pub fn host_transceive(&mut self, iface: Interface, capdu: &[u8], max: usize) -> Option<Vec<u8>> {
-        if !iface.is_host() {
-            return None;
-        }
-        self.on_interface(iface, |e| t0::transceive(e, capdu, max)).map(|r| r.to_bytes())
+    /// One command APDU (short: case 1 to 4) on interface `iface`, with what a
+    /// T=0 reader exposes ('61xx' / '6Cxx', GET RESPONSE), each interface with
+    /// its own channels: the response APDU, at most `max` bytes ('6F00' if it
+    /// does not fit).  None if `max` has no room for SW1 SW2.
+    pub fn transceive(&mut self, iface: Interface, capdu: &[u8], max: usize) -> Option<Vec<u8>> {
+        self.on_interface(iface, |e| apdu::transceive(e, capdu, max)).map(|r| r.to_bytes())
     }
 
-    /// "Power on" of a host interface: its channels closed, its pending
-    /// responses dropped, its RSP session ended.
-    pub fn reset_host_interface(&mut self, iface: Interface) {
+    /// A new session on `iface`: for the terminal a card reset
+    /// ([`Euicc::card_reset`]); for a host interface its channels closed, its
+    /// pending responses dropped, its RSP session ended.
+    pub fn reset_interface(&mut self, iface: Interface) {
         if !iface.is_host() {
+            self.card_reset();
             return;
         }
         self.on_interface(iface, |e| {
@@ -278,7 +202,7 @@ impl Euicc {
             e.reset_channels();
             let terminal_active = e.terminal_active;
             e.jc_host_reset(terminal_active);
-            e.t0.clear(iface);
+            e.responses.clear(iface);
             e.reset_pin_session();
             // the interface's RSP session (and download) ends with it
             if e.rsp_session.interface() == Some(iface) {
@@ -288,25 +212,24 @@ impl Euicc {
         })
     }
 
-    /// A terminal is active on the SIM contacts; profile switches requested
-    /// from the host are then applied via REFRESH.
+    /// A terminal session is going on; profile switches requested on a host
+    /// interface are then applied via REFRESH.
     pub fn set_terminal_active(&mut self, active: bool) {
         self.terminal_active = active;
     }
 
-    /// A terminal is active on the SIM contacts.
+    /// A terminal session is going on.
     pub(crate) fn terminal_active(&self) -> bool {
         self.terminal_active
     }
 
     /// Ask the terminal of the session in progress to reset the card: a REFRESH
-    /// (UICC reset) it fetches after its next command.  The firmware's relay
-    /// hands the next session to another card so.  False if it cannot be asked now: no
-    /// terminal session runs, its terminal takes no proactive commands (no TERMINAL
-    /// PROFILE yet), or it has another one to do first (a menu the user is in).
+    /// (UICC reset) it fetches after its next command.  False if it cannot be
+    /// asked now: no terminal session runs, its terminal takes no proactive
+    /// commands (no TERMINAL PROFILE yet), or it has another one to do first.
     pub fn request_terminal_reset(&mut self) -> bool {
         let able = self.terminal_active && self.terminal_profile_received();
-        if !able || self.proactive_pending() || self.stk_session() {
+        if !able || self.proactive_pending() || self.stk_session() || self.jc_tk_session() {
             return false;
         }
         self.request_refresh();
@@ -319,70 +242,17 @@ fn iccid_digits(bcd: &[u8]) -> String {
     bcd.iter().flat_map(|&b| [b & 0x0F, b >> 4]).filter(|&d| d <= 9).map(|d| char::from(b'0' + d)).collect()
 }
 
-impl T0Card for Euicc {
-    fn t0_state(&mut self) -> &mut t0::State {
-        &mut self.t0
+impl ApduCard for Euicc {
+    fn response_state(&mut self) -> &mut apdu::State {
+        &mut self.responses
     }
 
     fn interface(&self) -> Interface {
         self.command_interface()
     }
 
-    fn process_apdu(&mut self, capdu: &[u8], max: usize, fetch: Option<&mut dyn DataFetch>) -> Response {
-        let Some(f) = fetch else {
-            return self.process_command(capdu, max);
-        };
-        let p: *mut (dyn DataFetch + '_) = f;
-        // SAFETY: only the lifetime is erased; the pointer is cleared below,
-        // before `f`'s borrow ends (see fetch_trampoline).
-        let p: *mut (dyn DataFetch + 'static) = unsafe { core::mem::transmute(p) };
-        self.fetch.0 = Some(p);
-        self.uicc.data_fetch = Some(fetch_trampoline);
-        let response = self.process_command(capdu, max);
-        self.uicc.data_fetch = None;
-        self.fetch.0 = None;
-        response
-    }
-
-    fn command_data(&mut self, h: &Header) -> CommandData {
-        self.command_case(h)
-    }
-
-    fn atr(&mut self) -> Vec<u8> {
-        Euicc::atr(self)
-    }
-
-    fn card_reset(&mut self) {
-        Euicc::card_reset(self)
-    }
-
-    fn ta1(&self) -> u8 {
-        self.cfg.ta1
-    }
-
-    fn offers_t1(&self) -> bool {
-        self.cfg.t1
-    }
-
-    /// The APDU as it came: the dispatcher takes cases 1 to 4 with their Le
-    /// (RETRIEVE DATA, GET CHALLENGE and applets use Ne).
-    fn process_apdu_t1(&mut self, capdu: &[u8], _: &Header, _: Option<&[u8]>, _: usize) -> Response {
-        self.process_command(capdu, t0::RESPONSE_MAX)
-    }
-}
-
-/// The card in the card task, as the CCID engine sees it.
-impl CardPort for Euicc {
-    fn transceive(&mut self, iface: Interface, capdu: &[u8], max: usize) -> Option<Vec<u8>> {
-        self.host_transceive(iface, capdu, max)
-    }
-
-    fn reset_interface(&mut self, iface: Interface) {
-        self.reset_host_interface(iface)
-    }
-
-    fn atr(&mut self) -> Vec<u8> {
-        self.host_atr()
+    fn process_apdu(&mut self, capdu: &[u8], max: usize) -> Response {
+        self.process_command(capdu, max)
     }
 }
 
@@ -392,13 +262,11 @@ mod atr_tests {
 
     #[test]
     fn atr() {
-        let card = |t1| Euicc { cfg: Config { t1, ..Config::default() }, ..Euicc::default() };
-        // T=0, then T=1 (IFSC 254, BWI 4, CWI 5), then T=15: class B, eUICC
-        let with_t1 = "3B9A9680B1FE453F02828031E073FE211F829000C9";
-        let t0_only = "3B9A96803F02828031E073FE211F829000C3";
-        assert_eq!(hex::encode_upper(card(true).atr()), with_t1);
-        assert_eq!(hex::encode_upper(card(true).host_atr()), t0_only, "the host interfaces: T=0");
-        assert_eq!(hex::encode_upper(card(false).atr()), t0_only);
+        // T=0 (F = 512, D = 32 offered), then T=15: class B, eUICC
+        assert_eq!(hex::encode_upper(Euicc::default().atr()), "3B9A96803F02828031E073FE211F829000C3");
+        assert_eq!(super::ATR.iter().skip(1).fold(0, |a, b| a ^ b), 0, "TCK");
+        let cfg = Config { atr: [0x3B, 0x00].to_vec(), ..Config::default() };
+        assert_eq!(Euicc { cfg, ..Euicc::default() }.atr(), [0x3B, 0x00], "the platform's own");
     }
 }
 
@@ -408,22 +276,20 @@ mod size_tests {
     fn print_sizes() {
         use core::mem::size_of;
         std::println!(
-            "Euicc {} | uicc {} profiles {} fs {} t0 {} naa {} es10_auth {} es10_bpp {} identity {} crl {} blecfg {} notif {} saip {}",
+            "Euicc {} | uicc {} profiles {} fs {} responses {} naa {} es10_auth {} es10_bpp {} identity {} crl {} notif {} saip {}",
             size_of::<crate::Euicc>(),
             size_of::<crate::uicc::State>(),
             size_of::<crate::rsp::profiles::ProfileTable>(),
             size_of::<crate::uicc::fs::State>(),
-            size_of::<crate::transport::t0::State>(),
+            size_of::<crate::transport::apdu::State>(),
             size_of::<crate::uicc::naa::State>(),
             size_of::<crate::es10::Session>(),
             size_of::<crate::es10::Download>(),
             size_of::<crate::rsp::identity::Identity>(),
             size_of::<crate::rsp::crl::CrlStore>(),
-            size_of::<crate::ble::SettingsStore>(),
             size_of::<crate::rsp::notif::Notifications>(),
             size_of::<crate::saip::State>(),
         );
-        std::println!("Ccid {}", size_of::<crate::transport::ccid::Ccid>());
         #[cfg(javacard)]
         std::println!(
             "jc {} Applet {} Pkg {} tk::Store {} access::Store {}",

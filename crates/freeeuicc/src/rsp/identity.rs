@@ -20,7 +20,11 @@
 //!        | ci | eum | euicc), lengths big-endian.
 //!
 //! A credential set is referred to by its index in [`Identity::credentials`].
-//! The texts of [`IdentityError`] are those the console shows.
+//!
+//! A new identity is provisioned through [`Euicc::identity_begin`]: the eUICC
+//! key of each set generated on the card ([`Euicc::identity_generate_key`]),
+//! the certificates put in ([`Euicc::identity_put`]), then validated and
+//! stored as a whole ([`Euicc::identity_commit`]).
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -60,7 +64,7 @@ fn wipe(b: &mut [u8]) {
 
 /// The certificates of a credential set, in the order of the blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CertKind {
+pub enum CertKind {
     Ci = 0,
     Eum = 1,
     Euicc = 2,
@@ -76,9 +80,9 @@ impl fmt::Display for CertKind {
     }
 }
 
-/// What the console provisions into a staged set.
+/// What is put into a credential set being provisioned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProvisioningField {
+pub enum ProvisioningField {
     /// a certificate (DER, appended)
     Certificate(CertKind),
     /// the eUICC private key (32 bytes)
@@ -86,8 +90,8 @@ pub(crate) enum ProvisioningField {
 }
 
 impl ProvisioningField {
-    /// The fields in the order of the console's `prov put` names (ci, eum, euicc, sk).
-    pub(crate) const ALL: [ProvisioningField; 4] = [
+    /// Every field: the CI, EUM and eUICC certificates, the private key.
+    pub const ALL: [ProvisioningField; 4] = [
         ProvisioningField::Certificate(CertKind::Ci),
         ProvisioningField::Certificate(CertKind::Eum),
         ProvisioningField::Certificate(CertKind::Euicc),
@@ -97,7 +101,7 @@ impl ProvisioningField {
 
 /// Why a credential set fails its checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SetProblem {
+pub enum SetProblem {
     CertificateMissing(CertKind),
     CertificateUnparsable(CertKind),
     WrongCurve(CertKind),
@@ -115,7 +119,7 @@ pub(crate) enum SetProblem {
 
 /// Why an identity operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IdentityError {
+pub enum IdentityError {
     NotProvisioning,
     BadSetIndex,
     BadPrivateKeyLength,
@@ -142,15 +146,15 @@ impl fmt::Display for IdentityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use IdentityError::*;
         match self {
-            NotProvisioning => f.write_str("no provisioning in progress (prov begin)"),
+            NotProvisioning => f.write_str("no identity is being provisioned"),
             BadSetIndex => write!(f, "set must be 0..{}", MAX_SETS - 1),
             BadPrivateKeyLength => write!(f, "private key must be {} bytes", SECRET_KEY_LEN),
             CertificateTooLarge => write!(f, "certificate too large (max {} bytes)", MAX_CERT_LEN),
             OutOfMemory => f.write_str("out of memory"),
             KeyGenerationFailed => f.write_str("key generation failed"),
             SetsNotContiguous => f.write_str("sets must be numbered from 0 without gaps"),
-            ProfilesInstalled => f.write_str("profiles are installed: delete them or run factory-reset first"),
-            NotificationsPending => f.write_str("notifications are pending: send them or run factory-reset first"),
+            ProfilesInstalled => f.write_str("profiles are installed: delete them first"),
+            NotificationsPending => f.write_str("notifications are pending: send or delete them first"),
             StorageWriteFailed => f.write_str("storage write failed"),
             StorageEraseFailed => f.write_str("storage erase failed"),
             Malformed => f.write_str("malformed"),
@@ -362,7 +366,7 @@ impl StagedSet {
             ci.subject_key_id().and_then(|k| k.try_into().ok()).ok_or(fail(SetProblem::CiWithoutSki))?;
         let curve = ci.curve();
         if let (true, Some(curve)) = (full, curve) {
-            const MSG: &[u8] = b"esp32-euicc key check\0"; // signed and verified with the key pair
+            const MSG: &[u8] = b"freeEUICC key check\0"; // signed and verified with the key pair
             let matches = crypto::ecdsa_sign(curve, &self.secret_key, MSG)
                 .is_some_and(|sig| crypto::ecdsa_verify(curve, eu.public_key(), MSG, &sig));
             if !matches {
@@ -660,23 +664,52 @@ impl Euicc {
         Ok(())
     }
 
-    /// Validate, store and activate the staged identity.
-    pub(crate) fn commit_identity(&mut self) -> Result<(), IdentityError> {
+    /// Start provisioning a new identity, staged until
+    /// [`Euicc::identity_commit`]; an identity staged before is dropped.
+    pub fn identity_begin(&mut self) {
+        self.identity.begin_provisioning();
+    }
+
+    /// Generate the eUICC private key of credential set `set` (0 to 3) of the
+    /// identity being provisioned, on `curve`: its public key, an uncompressed
+    /// point, for the eUICC certificate.
+    pub fn identity_generate_key(&mut self, set: usize, curve: crate::Curve) -> Result<[u8; 65], IdentityError> {
+        self.identity.generate_key(set, curve)
+    }
+
+    /// Put a field of credential set `set` of the identity being provisioned:
+    /// a certificate (DER; data is appended to what was put before) or the
+    /// private key (32 bytes).
+    pub fn identity_put(&mut self, set: usize, field: ProvisioningField, data: &[u8]) -> Result<(), IdentityError> {
+        self.identity.stage(set, field, data)
+    }
+
+    /// Drop the identity being provisioned.
+    pub fn identity_abort(&mut self) {
+        self.identity.abort_provisioning();
+    }
+
+    /// Validate, store and activate the identity being provisioned (sets
+    /// numbered from 0); it needs a card without profiles and notifications.
+    pub fn identity_commit(&mut self) -> Result<(), IdentityError> {
         let n = self.identity.staged_count()?;
         self.check_card_empty()?;
         let eid = self.identity.store_staged(n)?;
         self.rsp_session_reset();
         self.identity.activate_staged(n, eid);
+        self.activate_profile_fs(); // the empty file system's EF.ICCID comes from the EID
         Ok(())
     }
 
-    /// Back to the built-in SGP.26 identity.
-    pub(crate) fn use_builtin_identity(&mut self) -> Result<(), IdentityError> {
+    /// Back to the built-in SGP.26 test identity; it needs a card without
+    /// profiles and notifications.
+    pub fn use_builtin_identity(&mut self) -> Result<(), IdentityError> {
         self.check_card_empty()?;
         plat().storage_erase(KEY).map_err(|_| IdentityError::StorageEraseFailed)?;
         self.rsp_session_reset();
         self.identity.use_builtin();
         self.identity.clear_stage();
+        self.activate_profile_fs(); // the empty file system's EF.ICCID comes from the EID
         logi!("identity: back to the SGP.26 test identity");
         Ok(())
     }
@@ -801,7 +834,7 @@ pub(crate) mod tests {
         e.identity.stage(0, ProvisioningField::PrivateKey, &sk).unwrap();
         // set 1 empty, an EUM certificate for set 2
         e.identity.stage(2, ProvisioningField::Certificate(CertKind::Eum), &td("eum1.der")).unwrap();
-        assert_eq!(e.commit_identity(), Err(IdentityError::SetsNotContiguous));
+        assert_eq!(e.identity_commit(), Err(IdentityError::SetsNotContiguous));
         assert_eq!(storage_get(KEY), None);
         assert!(!e.identity.is_provisioned());
         e.identity.abort_provisioning();
@@ -823,7 +856,7 @@ pub(crate) mod tests {
                     e.identity.abort_provisioning();
                     Ok(())
                 }
-                "commit" => e.commit_identity(),
+                "commit" => e.identity_commit(),
                 "default" => e.use_builtin_identity(),
                 "put" => {
                     let field = ["ci", "eum", "euicc"].iter().position(|x| *x == f[2]).unwrap();

@@ -12,13 +12,13 @@ use crate::card::selftest_profile::SELFTEST_UPP;
 use crate::crypto::{self, Curve};
 use crate::platform::plat;
 use crate::rsp::cert::Cert;
-use crate::transport::t0::{self, SW1_BYTES_AVAILABLE};
+use crate::transport::apdu::{self, SW1_BYTES_AVAILABLE};
 use crate::uicc::fs::{FileType, FID_INT_AKA};
 use crate::uicc::naa::{milenage, AkaParams};
 use crate::{loge, logi, Euicc};
 
 /// What is signed, derived from and encrypted (with a trailing NUL).
-const MESSAGE: &[u8] = b"esp32-euicc self test.\0";
+const MESSAGE: &[u8] = b"freeEUICC self test.\0";
 /// The storage key the storage check writes and erases.
 const STORAGE_KEY: &str = "selftest";
 /// The size of the value the storage check writes.
@@ -195,7 +195,7 @@ impl Run<'_> {
 
     /// A command APDU through the T=0 reader emulation.
     fn xfer(&mut self, capdu: &str) -> Response {
-        t0::transceive(self.card, &unhex(capdu), RESPONSE_MAX).unwrap_or(Response::status(Sw::UNKNOWN))
+        apdu::transceive(self.card, &unhex(capdu), RESPONSE_MAX).unwrap_or(Response::status(Sw::UNKNOWN))
     }
 
     /// 5. the APDU / T=0 layer against the active file system and the ISD-R

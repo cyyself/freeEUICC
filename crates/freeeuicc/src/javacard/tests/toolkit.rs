@@ -25,8 +25,7 @@ use rjcvm::FileCtx;
 use rjcvm::*;
 use sim::Rec;
 
-const TS48: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/TS48v5_SAIP2.3_NoBERTLV.der"));
+const TS48: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/TS48v5_SAIP2.3_NoBERTLV.der"));
 const V_HELLO: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/jctk/hello.txt"));
 const V_EVENTS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/jctk/events.txt"));
 const V_USAT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/jctk/usat.txt"));
@@ -309,8 +308,7 @@ fn card() -> (MutexGuard<'static, ()>, Box<Euicc>) {
         plat().storage_erase(&format!("jcp{i}")).unwrap();
     }
     let mut e: Box<Euicc> = Box::default();
-    e.cfg.stk_menu = crate::StkMenu::NONE; // as the C reference runs
-    e.cfg.dummy_profile = false;
+    e.stk.menu_off = true; // as the C reference runs: the card sets up no menu
     let im = crate::saip::build_fs(TS48, None).expect("TS.48 file system");
     let slot = crate::rsp::profiles::SlotId::new(SLOT.into()).unwrap();
     e.fs.activate(im, Some(slot));
@@ -754,8 +752,7 @@ fn jac_record_layout() {
 
 const AV_PKG: &[u8] = &[0xF0, 0x00, 0x00, 0x00, 0x07];
 const AV_AID: &[u8] = &[0xF0, 0x00, 0x00, 0x00, 0x07, 0x01];
-const AVAIL_TEST: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/javacard/AvailTest.ijc"));
+const AVAIL_TEST: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/javacard/AvailTest.ijc"));
 
 /// suspend / resume through the toolkit (the VM keeps the parked frames aside,
 /// the TERMINAL RESPONSE resumes them), as jc/tests.rs suspend_resume did with

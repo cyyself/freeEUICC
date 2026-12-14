@@ -1,8 +1,7 @@
-//! Differential tests of the OTA (and, through the same runner, of the SIM
-//! Toolkit menu and the console) against the C core: the vectors of
-//! testdata/ota and testdata/stk (see testdata/README.md), replayed on
-//! the whole card (the UICC runs the RFM commands, the Java Card runtime the
-//! RAM ones, uicc::stk the menu), and unit tests of the secured packets.
+//! Differential tests of the OTA against the C core: the vectors of
+//! testdata/ota (see testdata/README.md), replayed on the whole card (the
+//! UICC runs the RFM commands, the Java Card runtime the RAM ones, uicc::stk
+//! the toolkit applets' menu), and unit tests of the secured packets.
 use super::*;
 use crate::crypto;
 use crate::platform::{plat, storage_get};
@@ -36,9 +35,8 @@ fn slot_keys(slot: i32) -> Vec<String> {
 }
 
 /// The locks of every storage key group the card touches (RSP, Java Card,
-/// BLE settings, identity), in the order the other tests take them.
+/// identity), in the order the other tests take them.
 pub(crate) struct Locks(
-    #[allow(dead_code)] MutexGuard<'static, ()>,
     #[allow(dead_code)] MutexGuard<'static, ()>,
     #[allow(dead_code)] MutexGuard<'static, ()>,
     #[allow(dead_code)] MutexGuard<'static, ()>,
@@ -47,9 +45,8 @@ pub(crate) struct Locks(
 pub(crate) fn locks() -> Locks {
     let a = crate::es10::tests::RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let b = crate::javacard::test_support::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let c = crate::ble::tests::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let d = crate::rsp::identity::tests::IDN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    Locks(a, b, c, d)
+    let c = crate::rsp::identity::tests::IDN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Locks(a, b, c)
 }
 
 /// empty storage (the keys the card may write)
@@ -59,16 +56,15 @@ pub(crate) fn erase_all() {
     for s in 0..8 {
         slot_keys(s).iter().for_each(|k| _ = p.storage_erase(k));
     }
-    for k in ["st", "nt", "jcs", "stk", "stk_profile", "ble", "aram", "idn", "selftest"] {
+    for k in ["st", "nt", "jcs", "idn", "selftest"] {
         p.storage_erase(k).unwrap();
     }
     (0..crate::javacard::JC_MAX_PKGS).for_each(|i| _ = p.storage_erase(&format!("jcp{i}")));
 }
 
-/// `euicc_init` on the stored state, with the menu bits and the dummy profile of the build
-pub(crate) fn boot(stk: crate::StkMenu, dummy: bool) -> Box<Euicc> {
-    let cfg = crate::Config { stk_menu: stk, dummy_profile: dummy, ..crate::Config::default() };
-    Box::new(Euicc::new(cfg))
+/// `euicc_init` on the stored state
+pub(crate) fn boot() -> Box<Euicc> {
+    Box::new(Euicc::new(crate::Config::default()))
 }
 
 /// the vectors' "hash": each node (44 bytes) and its content
@@ -95,20 +91,51 @@ pub(crate) fn vector_path(dir: &str, name: &str) -> String {
     format!("{}/testdata/{}/{}.txt", env!("CARGO_MANIFEST_DIR"), dir, name)
 }
 
+/// FREEEUICC_UPDATE_VECTORS set: a vector runner writes the answers that
+/// differ into the vector file instead of failing (to adapt vectors recorded
+/// with another card to a change of this one; review the diff).
+pub(crate) fn update_mode() -> bool {
+    std::env::var_os("FREEEUICC_UPDATE_VECTORS").is_some()
+}
+
+/// Write `changes` (line number from 1, new answer) into the vector file.
+pub(crate) fn rewrite_answers(path: &str, changes: &[(usize, String)]) {
+    if changes.is_empty() {
+        return;
+    }
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    for (ln, answer) in changes {
+        let line = &mut lines[ln - 1];
+        let (cmd, _) = line.split_once(" => ").unwrap();
+        *line = format!("{cmd} => {answer}");
+    }
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    println!("{path}: {} answers updated", changes.len());
+}
+
 /// Replay testdata/<dir>/<name>.txt; returns the number of answers compared.
 pub(crate) fn run(dir: &str, name: &str) -> usize {
+    run_with(dir, name, usize::MAX, |_| {})
+}
+
+/// [`run`] up to line `last`, then `after` on the card (before the storage is erased).
+pub(crate) fn run_with(dir: &str, name: &str, last: usize, after: impl FnOnce(&mut Euicc)) -> usize {
     let _c = crate::CCompat::on(); // replays the C core's vectors
     let _l = locks();
     erase_all();
     let path = vector_path(dir, name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let (mut stk, mut dummy) = (crate::StkMenu::PROFILES | crate::StkMenu::BLE, true);
-    let mut e: Box<Euicc> = boot(stk, dummy);
+    let mut e: Box<Euicc> = boot();
     let mut rmax = 300usize;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut compared = 0usize;
+    let mut changes: Vec<(usize, String)> = Vec::new();
     for (ln, line) in text.lines().enumerate() {
         let ln = ln + 1;
+        if ln > last {
+            break;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -124,17 +151,8 @@ pub(crate) fn run(dir: &str, name: &str) -> usize {
         }
         let w: Vec<&str> = cmd.split(' ').collect();
         let got: String = match w[0] {
-            "config" => {
-                for o in &w[1..] {
-                    let (k, v) = o.split_once('=').unwrap();
-                    match k {
-                        "stk" => stk = crate::StkMenu::from_bits(v.parse().unwrap()),
-                        "dummy" => dummy = v == "1",
-                        _ => panic!("{name}:{ln}: {o}"),
-                    }
-                }
-                continue;
-            }
+            // the menu and the dummy profile of the C core's build: neither is in this card
+            "config" => continue,
             "W" => {
                 if w[2] == "-" {
                     plat().storage_erase(w[1]).unwrap();
@@ -150,12 +168,11 @@ pub(crate) fn run(dir: &str, name: &str) -> usize {
             }
             "erase" => {
                 erase_all();
-                (stk, dummy) = (crate::StkMenu::PROFILES | crate::StkMenu::BLE, true);
-                e = boot(stk, dummy);
+                e = boot();
                 continue;
             }
             "init" | "restart" => {
-                e = boot(stk, dummy);
+                e = boot();
                 continue;
             }
             "reset" => {
@@ -188,25 +205,23 @@ pub(crate) fn run(dir: &str, name: &str) -> usize {
                 stored_str(storage_get(w[1]).as_deref())
             }
             "hash" => fs_hash(&e),
-            "con" => e
-                .console_command(&cmd[4..], crate::card::console::CONSOLE_MAX)
-                .unwrap_or_default()
-                .replace('\\', "\\\\")
-                .replace('\n', "\\n"),
             _ => {
                 let r = if rmax < 2 { Vec::new() } else { e.process_command(&hx(cmd), rmax).to_bytes() };
                 hex::encode_upper(&r)
             }
         };
         let want = want.unwrap_or_else(|| panic!("{name}:{ln}: no answer for {line}"));
+        if update_mode() && got != want && !tag.is_some_and(|t| t.starts_with("rnd ")) {
+            changes.push((ln, got));
+            compared += 1;
+            continue;
+        }
         match tag {
             Some(t) if t.starts_with("rnd ") => {
-                // the first n bytes of an APDU response (n characters of a console reply), its
-                // status word (the reply's last line)
+                // the first n bytes of an APDU response, its status word
                 let n: usize = t[4..].parse().unwrap();
                 let (g, w) = (got.as_bytes(), want.as_bytes());
-                // the SW: 4 hex digits; a console reply's "OK\n" (escaped): 4 characters
-                let (pre, suf) = if cmd.starts_with("con ") { (n, 4) } else { (2 * n, 4) };
+                let (pre, suf) = (2 * n, 4);
                 assert!(
                     g.len() == w.len() && g[g.len() - suf..] == w[w.len() - suf..] && g[..pre] == w[..pre],
                     "{name}:{ln}: {line}\n got {got}"
@@ -217,6 +232,8 @@ pub(crate) fn run(dir: &str, name: &str) -> usize {
         compared += 1;
     }
     println!("{dir}/{name}: {compared} answers compared");
+    rewrite_answers(&path, &changes);
+    after(&mut e);
     erase_all();
     compared
 }
@@ -368,7 +385,8 @@ fn headers() {
 fn expanded_script_ends_when_full() {
     let _l = locks();
     erase_all();
-    let mut e = boot(crate::StkMenu::PROFILES | crate::StkMenu::BLE, true); // the dummy profile
+    let mut e = boot();
+    e.fs.activate(crate::saip::build_fs(&package("dummy"), None).unwrap(), None); // a profile with EF.ICCID
     let rfm = config::Rfm {
         instance: config::RfmInstance::decode(&[0; config::RFM_SIZE]),
         access_domain_data: Default::default(),
@@ -395,7 +413,8 @@ fn expanded_script_ends_when_full() {
 fn expanded_script_of_128_commands() {
     let _l = locks();
     erase_all();
-    let mut e = boot(crate::StkMenu::PROFILES | crate::StkMenu::BLE, true); // the dummy profile
+    let mut e = boot();
+    e.fs.activate(crate::saip::build_fs(&package("dummy"), None).unwrap(), None); // a profile with EF.ICCID
     let rfm = config::Rfm {
         instance: config::RfmInstance::decode(&[0; config::RFM_SIZE]),
         access_domain_data: Default::default(),
@@ -445,7 +464,7 @@ fn counter_not_stored() {
         ..Node::default()
     };
     let node = b.add(&cfg, 0).unwrap();
-    let mut e = boot(crate::StkMenu::NONE, false);
+    let mut e = boot();
     let slot = crate::rsp::profiles::SlotId::new(5).unwrap();
     e.fs.activate(b.finish().unwrap(), Some(slot));
     let counter = Counter([0, 0, 0, 0, 7]);

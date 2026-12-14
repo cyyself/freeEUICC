@@ -153,7 +153,7 @@ fn generated_tables() {
     );
     assert_eq!(TEMPLATES.iter().find(|t| t.name == "FilesCsimOptionalV2").unwrap().base, TemplateBase::Csim);
     assert_eq!(&crate::card::selftest_profile::SELFTEST_UPP[..], &package("SAIP2.1_gfmsuci")[..]);
-    assert_eq!(crate::rsp::dummy_profile::DUMMY_UPP.len(), 6865);
+    assert_eq!(crate::uicc::fs::testutil::package("dummy").len(), 6865);
 }
 
 #[test]

@@ -625,16 +625,13 @@ impl IndexMut<NodeId> for Image {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     image: Image,
-    /// profile slot of the image, None for one kept in RAM only (the dummy
-    /// profile's, the empty file system)
+    /// profile slot of the image, None for one kept in RAM only (the empty
+    /// file system)
     pub(crate) slot: Option<SlotId>,
     /// changed since it was stored
     pub(crate) dirty: bool,
     /// when it became dirty ([`Platform::millis`](crate::platform::Platform::millis))
     pub(crate) dirty_ms: u32,
-    /// the dummy profile's (presented while no profile is enabled, see
-    /// [`crate::rsp::profiles`])
-    pub(crate) dummy: bool,
 }
 
 impl Deref for State {
@@ -653,12 +650,12 @@ impl DerefMut for State {
 impl State {
     /// No file system (its memory is released).
     pub(crate) fn unload(&mut self) {
-        *self = State { dummy: self.dummy, ..State::default() };
+        *self = State::default();
     }
 
     /// The image becomes the enabled file system of `slot` (None: RAM only).
     pub(crate) fn activate(&mut self, image: Image, slot: Option<SlotId>) {
-        *self = State { image, slot, dummy: self.dummy, ..State::default() };
+        *self = State { image, slot, ..State::default() };
     }
 
     /// The content changed: written back after the debounce

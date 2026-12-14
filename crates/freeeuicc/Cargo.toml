@@ -22,7 +22,6 @@ hmac = { version = "0.13", default-features = false }
 aes = { version = "0.9", default-features = false }
 cmac = { version = "0.8", default-features = false }
 des = { version = "0.9", default-features = false }
-ccm = { version = "0.6", default-features = false }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }
 keccak = { version = "0.2", default-features = false }
 

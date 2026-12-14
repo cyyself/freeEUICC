@@ -22,7 +22,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 use rjcvm::testing as hooks;
 use rjcvm::testing::{API_CLASSES, API_METHODS, API_PKGS};
@@ -299,19 +299,6 @@ fn api_tables() {
 
 // ------------------------------------------------------------ TestApplet
 
-static LAZY: Mutex<(Vec<u8>, u32)> = Mutex::new((Vec::new(), 0));
-
-/// T=0 lazy receive: the command data the terminal sends after the procedure byte
-fn lazy_fetch(_e: &mut Euicc, buf: &mut [u8]) -> Result<(), crate::javacard::NotReceived> {
-    let mut l = LAZY.lock().unwrap();
-    l.1 += 1;
-    if l.0.len() != buf.len() {
-        return Err(crate::javacard::NotReceived);
-    }
-    buf.copy_from_slice(&l.0);
-    Ok(())
-}
-
 #[test]
 fn testapplet() {
     let (_g, mut e) = card();
@@ -406,20 +393,9 @@ fn testapplet() {
     assert_eq!((sw, r[0]), (0x9000, 0x11));
     assert_eq!(u.j(e, "800600000431323334").1, 0x9000); // the PIN value persisted
 
-    // T=0 lazy receive: a header only (P3 may be Lc or Le), the data on demand
-    e.uicc.data_fetch = Some(lazy_fetch);
-    *LAZY.lock().unwrap() = (vec![], 0);
-    let (r, sw) = u.j(e, "8002000002"); // case 2: setOutgoing, nothing received
-    assert_eq!((sw, r[1], LAZY.lock().unwrap().1), (0x9000, 6, 0));
-    *LAZY.lock().unwrap() = (h("AABB"), 0);
-    assert_eq!(u.j(e, "8003000002"), (vec![], 0x9000)); // case 3: setIncomingAndReceive fetches
-    assert_eq!(LAZY.lock().unwrap().1, 1);
+    // case 3: setIncomingAndReceive takes the data that came with the command
+    assert_eq!(u.j(e, "8003000002AABB"), (vec![], 0x9000));
     assert_eq!(u.j(e, "8004000002"), (h("AABB"), 0x9000));
-    *LAZY.lock().unwrap() = (h("112233"), 0);
-    assert_eq!(u.j(e, "8001000003"), (h("112233"), 0x9000)); // case 4
-    *LAZY.lock().unwrap() = (h("11"), 0); // the terminal does not deliver: APDUException.IO_ERROR
-    assert_eq!(u.j(e, "8001000003").1, 0x6F00);
-    e.uicc.data_fetch = None;
     u.reset(e);
     u.j(e, "00A4040006F00000000101");
     assert_eq!(u.j(e, "8004000002"), (h("AABB"), 0x9000));
