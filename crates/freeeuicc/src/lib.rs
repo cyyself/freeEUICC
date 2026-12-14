@@ -18,9 +18,14 @@ extern crate std;
 
 pub mod apdu;
 pub(crate) mod crypto;
+pub mod extension;
 pub(crate) mod layout;
 pub mod platform;
-pub(crate) mod tlv;
+pub mod tlv;
+/// The replay of recorded sessions on the whole card, for tests (also those of
+/// a crate built on this one: the feature "testing").
+#[cfg(any(test, feature = "testing"))]
+pub mod vectors;
 
 pub mod card;
 pub(crate) mod es10;
@@ -42,7 +47,25 @@ pub use rsp::profiles::EUICC_MAX_PROFILES;
 /// The eUICC identity: the types of [`Euicc::identity_begin`] and the calls
 /// after it.
 pub mod identity {
-    pub use crate::rsp::identity::{CertKind, IdentityError, ProvisioningField, SetProblem};
+    pub use crate::rsp::identity::{CertKind, CredentialInfo, IdentityError, ProvisioningField, SetProblem};
+}
+
+/// The SIM Toolkit (ETSI TS 102 223) as the card uses it, for an
+/// [`extension`]'s menu: proactive commands, the TERMINAL PROFILE, TERMINAL
+/// RESPONSEs, the texts of the commands, the toolkit applets' menu entries.
+pub mod toolkit {
+    pub use crate::javacard::MenuItem;
+    pub use crate::uicc::stk::command::{
+        find_object, CommandType, Device, Facility, GeneralResult, ProactiveCommand, Qualifier, Tag, Template,
+        TerminalProfile, TimeUnit,
+    };
+    pub use crate::uicc::stk::text;
+    pub use crate::uicc::stk::TerminalResponse;
+}
+
+/// The installed profiles as the card's user sees them ([`Euicc::profiles`]).
+pub mod profiles {
+    pub use crate::rsp::profiles::{ProfileError, ProfileInfo};
 }
 
 // The C core's test vectors (images, FCPs, sessions, toolkit natives) were recorded
@@ -51,23 +74,24 @@ pub mod identity {
 // USIM AID never passed SUCIRegistry, ...).  A unit test replaying them turns the C
 // behaviour on with `let _c = crate::CCompat::on();`; every other test, and every
 // build, has the corrected behaviour (thread local: tests run in parallel).
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 std::thread_local! {
     static C_COMPAT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// tests: the C core's behaviour for the life of the guard
-#[cfg(test)]
-pub(crate) struct CCompat(bool);
+#[cfg(any(test, feature = "testing"))]
+pub struct CCompat(bool);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl CCompat {
-    pub(crate) fn on() -> CCompat {
+    /// The C core's behaviour in this thread while the guard lives.
+    pub fn on() -> CCompat {
         CCompat(C_COMPAT.with(|c| c.replace(true)))
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl Drop for CCompat {
     fn drop(&mut self) {
         let prev = self.0;
@@ -75,14 +99,16 @@ impl Drop for CCompat {
     }
 }
 
-/// the C core's behaviour wanted (unit tests replaying C vectors only)
+/// The C core's behaviour wanted: only in unit tests replaying its vectors
+/// ([`CCompat`], the feature "testing"); false in every build without it.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn c_compat() -> bool {
-    #[cfg(test)]
+pub fn c_compat() -> bool {
+    #[cfg(any(test, feature = "testing"))]
     {
         C_COMPAT.with(|c| c.get())
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "testing")))]
     {
         false
     }
@@ -141,10 +167,37 @@ pub struct Euicc {
     pub(crate) download: es10::Download,
     pub(crate) ota: uicc::ota::State,
     pub(crate) stk: uicc::stk::State,
+    /// what the user of the crate adds ([`extension`])
+    pub(crate) ext: Option<alloc::boxed::Box<dyn extension::Extension>>,
+    /// the extension is taken out for a call ([`Euicc::with_extension`])
+    pub(crate) ext_busy: bool,
+    /// a menu change waits for the extension's return
+    pub(crate) ext_deferred: bool,
+    /// that change is being applied ([`Euicc::with_extension`])
+    pub(crate) ext_rerun: bool,
+    /// the extension was replaced (or taken) while taken out for a call: the one
+    /// taken out is not put back
+    pub(crate) ext_replaced: bool,
+    /// a factory reset was asked for while the extension was taken out for a
+    /// call: it runs when the call returns
+    pub(crate) ext_reset: bool,
+    /// counts the extensions replaced: a command's application left by its
+    /// extension's replacement is not told again
+    pub(crate) ext_generation: u32,
+    /// the profile presented while none is enabled ([`extension::FallbackProfile`])
+    pub(crate) fallback: Option<extension::FallbackProfile>,
+    /// the fallback profile presented is not the one set: presented at the next
+    /// card reset (its REFRESH)
+    pub(crate) fallback_stale: bool,
+    /// the file system is built after this (a factory reset): a fallback
+    /// profile set meanwhile is only kept
+    pub(crate) fs_deferred: bool,
     #[cfg(javacard)]
     pub(crate) jc: javacard::Slot,
     /// GET RESPONSE contexts of the interfaces (T=0 reader semantics)
     pub(crate) responses: transport::apdu::State,
     /// a terminal session is going on (the terminal interface is in use)
     pub(crate) terminal_active: bool,
+    /// the data on demand of the command being processed
+    pub(crate) fetch: card::FetchSlot,
 }

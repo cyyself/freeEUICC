@@ -100,8 +100,8 @@ interface: a firewall keeps other machines from plugging cards into this one.
 `vpcd --listen` turns it round, as vsmartcard's virtual cards do in their
 reversed mode: the card waits, and a reader connects to it (one at a time, only
 those `--allow` names). The reader may be on another machine: esp32-euicc's
-relay is to become one, so that the phone on that board's SIM contacts uses
-this card. A reader that connects again starts
+vpcd client is one, so that the phone on that board's SIM contacts uses this
+card. A reader that connects again starts
 the card's session anew. The connection is neither encrypted nor
 authenticated: allow the one reader only, on a network you trust.
 

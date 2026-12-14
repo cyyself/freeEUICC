@@ -50,6 +50,8 @@ pub(super) enum App {
     Isd,
     /// a Java Card applet of the profile
     Applet(AppletId),
+    /// a native application of the extension ([`crate::extension`]): its number
+    Extension(u8),
 }
 
 impl App {
@@ -77,12 +79,23 @@ pub(super) struct Channel {
     /// proprietary commands answer '6999' until the next SELECT (as the
     /// commercial reference card)
     pub(super) select_refused: bool,
+    /// the full AID of the extension's application selected ([`App::Extension`])
+    pub(super) ext_aid: Vec<u8>,
 }
 
 impl Channel {
     /// A closed channel at `df` with nothing else selected.
     pub(super) fn new(df: NodeId) -> Channel {
-        Channel { open: false, app: App::None, df, ef: None, record: None, transfer: None, select_refused: false }
+        Channel {
+            open: false,
+            app: App::None,
+            df,
+            ef: None,
+            record: None,
+            transfer: None,
+            select_refused: false,
+            ext_aid: Vec::new(),
+        }
     }
 
     /// An open channel at `df` with no application.
@@ -139,6 +152,12 @@ impl ChannelId {
         (0..CHANNELS_PER_INTERFACE).map(move |index| ChannelId { interface, index })
     }
 
+    /// The channel as the extension knows it; None for the private channel.
+    pub(super) fn public(self) -> Option<crate::extension::Channel> {
+        (self.index != Self::PRIVATE)
+            .then(|| crate::extension::Channel { interface: self.interface, number: self.number() })
+    }
+
     /// The channel number (as an applet selected on it sees it).
     pub(super) fn number(self) -> u8 {
         self.index as u8
@@ -179,10 +198,47 @@ impl Euicc {
             }
         }
         for id in ChannelId::all(interface) {
+            let open = self.uicc.channel(id).open;
+            if let (true, Some(ext), Some(channel)) = (open, self.ext.as_deref_mut(), id.public()) {
+                ext.channel_closed(channel);
+            }
             *self.uicc.channel_mut(id) = Channel::default();
         }
         self.uicc.channel_mut(ChannelId::basic(interface)).open = true;
         self.uicc.stores[interface.index()].reset();
+    }
+
+    /// The extension is replaced: its applications are deselected (their
+    /// channels have no application; it is told, if it is in the card), its
+    /// proactive command is not waited for.
+    pub(crate) fn extension_replaced(&mut self) {
+        for interface in Interface::ALL {
+            for id in ChannelId::all(interface) {
+                let c = self.uicc.channel_mut(id);
+                let App::Extension(n) = c.app else { continue };
+                let open = c.open; // (a closed one was told by channel_closed)
+                c.app = App::None;
+                c.ext_aid.clear();
+                if let (true, Some(ext), Some(channel)) = (open, self.ext.as_deref_mut(), id.public()) {
+                    ext.application_deselected(n, channel);
+                }
+            }
+        }
+        self.stk_extension_replaced();
+    }
+
+    /// The extension's application selected on the open channel this class
+    /// names, on the interface of the command (none in a script or a FileView
+    /// of the card's, nor for a SIM class).
+    pub(super) fn extension_channel(&self, cla: Cla) -> Option<u8> {
+        if self.uicc.private.is_some() || cla.is_sim() || cla == Cla::INVALID {
+            return None;
+        }
+        let channel = self.uicc.channel(ChannelId::logical(self.command_interface(), cla.channel())?);
+        match channel.app {
+            App::Extension(n) if channel.open => Some(n),
+            _ => None,
+        }
     }
 
     /// Is a Java Card applet selected on the channel this class names?
@@ -244,6 +300,9 @@ impl Euicc {
                     self.jc_deselect(applet);
                 }
                 self.adf_session_end(closed); // closing the channel ends its application session
+                if let (Some(ext), Some(channel)) = (self.ext.as_deref_mut(), closed.public()) {
+                    ext.channel_closed(channel);
+                }
                 let c = self.uicc.channel_mut(closed);
                 c.transfer = None;
                 c.open = false;

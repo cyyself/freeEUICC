@@ -186,6 +186,15 @@ impl fmt::Display for IdentityError {
     }
 }
 
+/// A credential set as [`Euicc::identity_sets`] shows it: its curve, the
+/// SubjectKeyIdentifier of its CI and its eUICC certificate (DER).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialInfo {
+    pub curve: Curve,
+    pub ci_ski: Vec<u8>,
+    pub euicc_certificate: Vec<u8>,
+}
+
 /// One credential set.  The built-in SGP.26 sets borrow the `'static` tables
 /// of [`crate::rsp::sgp26_certs`] (`Cow::Borrowed`); provisioned sets own
 /// their certificates (`Cow::Owned`).  The private key is a copy, wiped when
@@ -662,6 +671,19 @@ impl Euicc {
             return Err(IdentityError::NotificationsPending);
         }
         Ok(())
+    }
+
+    /// The credential sets of the identity in use (not their private keys).
+    pub fn identity_sets(&self) -> Vec<CredentialInfo> {
+        self.identity
+            .credentials()
+            .iter()
+            .map(|c| CredentialInfo {
+                curve: c.curve,
+                ci_ski: c.ci_ski.to_vec(),
+                euicc_certificate: c.euicc_cert.to_vec(),
+            })
+            .collect()
     }
 
     /// Start provisioning a new identity, staged until

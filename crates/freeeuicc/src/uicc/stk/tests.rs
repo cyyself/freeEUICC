@@ -68,7 +68,7 @@ fn commands() {
 #[test]
 fn menu_signatures() {
     let entry = |id, text: &[u8]| MenuItem { id, text: text.to_vec(), next_action: 0, help: false };
-    let menu = |title: &[u8], entries| Menu { title: title.to_vec(), entries };
+    let menu = |title: &[u8], items| Menu { title: title.to_vec(), items };
     let a = menu(b"Profile", alloc::vec![entry(1, b"Echo")]);
     assert_ne!(a.signature(), 0);
     assert_eq!(a.signature(), menu(b"Profile", alloc::vec![entry(1, b"Echo")]).signature());
@@ -139,15 +139,15 @@ fn menu_title_from_ef_sume() {
     let content = e.fs.content_mut(sume);
     content.fill(0xFF);
     content[..7].copy_from_slice(&[0x85, 0x05, b'H', b'e', b'l', b'l', b'o']);
-    assert_eq!(e.menu().title, b"Hello");
+    assert_eq!(e.menu().unwrap().title, b"Hello");
     // UCS-2 ('80'), as it is
     let content = e.fs.content_mut(sume);
     content.fill(0xFF);
     content[..7].copy_from_slice(&[0x85, 0x05, 0x80, 0x00, 0x48, 0x00, 0x69]);
-    assert_eq!(e.menu().title, [0x80, 0x00, 0x48, 0x00, 0x69]);
+    assert_eq!(e.menu().unwrap().title, [0x80, 0x00, 0x48, 0x00, 0x69]);
     // none: the label (no profile here: the default title)
     e.fs.content_mut(sume).fill(0xFF);
-    assert_eq!(e.menu().title, MENU_TITLE);
+    assert_eq!(e.menu().unwrap().title, MENU_TITLE);
     erase_all();
 }
 

@@ -8,11 +8,11 @@ use core::fmt;
 
 /// A BER-TLV tag: its identifier octets (at most 4) as one big-endian number.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Tag(pub(crate) u32);
+pub struct Tag(pub u32);
 
 impl Tag {
     /// The number of identifier octets.
-    pub(crate) const fn size(self) -> usize {
+    pub const fn size(self) -> usize {
         match self.0 {
             0..=0xFF => 1,
             0x100..=0xFFFF => 2,
@@ -22,7 +22,7 @@ impl Tag {
     }
 
     /// Append the identifier octets to `out`.
-    pub(crate) fn encode(self, out: &mut Vec<u8>) {
+    pub fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0.to_be_bytes()[4 - self.size()..]);
     }
 }
@@ -43,7 +43,7 @@ impl fmt::UpperHex for Tag {
 /// A TLV that does not parse (a truncated header or value, a tag or length
 /// longer than this parser takes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Malformed;
+pub struct Malformed;
 
 impl fmt::Display for Malformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -53,7 +53,7 @@ impl fmt::Display for Malformed {
 
 /// The output of a [`TlvBuilder`] would have exceeded its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Overflow;
+pub struct Overflow;
 
 impl fmt::Display for Overflow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,15 +63,15 @@ impl fmt::Display for Overflow {
 
 /// A parsed TLV: `raw` is the whole TLV (tag, length, value), `val` its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Tlv<'a> {
-    pub(crate) tag: Tag,
-    pub(crate) val: &'a [u8],
-    pub(crate) raw: &'a [u8],
+pub struct Tlv<'a> {
+    pub tag: Tag,
+    pub val: &'a [u8],
+    pub raw: &'a [u8],
 }
 
 /// Parse only the tag and length (the value may be incomplete, streaming):
 /// (tag, value length, header length).
-pub(crate) fn parse_header(buf: &[u8]) -> Option<(Tag, usize, usize)> {
+pub fn parse_header(buf: &[u8]) -> Option<(Tag, usize, usize)> {
     if buf.len() < 2 {
         return None;
     }
@@ -125,7 +125,7 @@ pub(crate) fn parse_header(buf: &[u8]) -> Option<(Tag, usize, usize)> {
 
 impl<'a> Tlv<'a> {
     /// Parse the TLV at the start of `buf` (it may be followed by more data).
-    pub(crate) fn parse(buf: &'a [u8]) -> Option<Tlv<'a>> {
+    pub fn parse(buf: &'a [u8]) -> Option<Tlv<'a>> {
         let (tag, vlen, h) = parse_header(buf)?;
         if h + vlen > buf.len() {
             return None;
@@ -134,29 +134,29 @@ impl<'a> Tlv<'a> {
     }
 
     /// Parse `buf`, which must be exactly one TLV.
-    pub(crate) fn parse_exact(buf: &'a [u8]) -> Option<Tlv<'a>> {
+    pub fn parse_exact(buf: &'a [u8]) -> Option<Tlv<'a>> {
         Tlv::parse(buf).filter(|t| t.raw.len() == buf.len())
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.val.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.val.is_empty()
     }
 
-    pub(crate) fn children(&self) -> TlvIter<'a> {
+    pub fn children(&self) -> TlvIter<'a> {
         TlvIter::new(self.val)
     }
 
     /// First child with `tag` (non-recursive); a malformed child ends the search.
-    pub(crate) fn find(&self, tag: Tag) -> Option<Tlv<'a>> {
+    pub fn find(&self, tag: Tag) -> Option<Tlv<'a>> {
         find(self.val, tag)
     }
 
     /// The value as an unsigned big-endian integer (at most 4 significant bytes).
-    pub(crate) fn uint(&self) -> Option<u32> {
+    pub fn uint(&self) -> Option<u32> {
         let v = self.val;
         if v.is_empty() || v.len() > 5 || (v.len() == 5 && v[0] != 0) {
             return None;
@@ -166,7 +166,7 @@ impl<'a> Tlv<'a> {
 
     /// A DER BIT STRING value as a mask, bit 0 = the first named bit (None:
     /// no BIT STRING, see [`get_bits`]).
-    pub(crate) fn bits(&self) -> Option<u32> {
+    pub fn bits(&self) -> Option<u32> {
         get_bits(self.val)
     }
 }
@@ -174,23 +174,23 @@ impl<'a> Tlv<'a> {
 /// Iterator over consecutive TLVs.  A malformed TLV ends the iteration with
 /// `failed()` set.
 #[derive(Clone)]
-pub(crate) struct TlvIter<'a> {
+pub struct TlvIter<'a> {
     rest: &'a [u8],
     failed: bool,
 }
 
 impl<'a> TlvIter<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
+    pub fn new(buf: &'a [u8]) -> Self {
         TlvIter { rest: buf, failed: false }
     }
 
-    pub(crate) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.failed
     }
 
     /// The next TLV: Ok(Some) a TLV, Ok(None) the end, Err a malformed TLV
     /// (which ends the iteration).
-    pub(crate) fn next_tlv(&mut self) -> Result<Option<Tlv<'a>>, Malformed> {
+    pub fn next_tlv(&mut self) -> Result<Option<Tlv<'a>>, Malformed> {
         if self.rest.is_empty() {
             return Ok(None);
         }
@@ -218,12 +218,12 @@ impl<'a> Iterator for TlvIter<'a> {
 }
 
 /// First TLV with `tag` among the consecutive TLVs of `buf`.
-pub(crate) fn find(buf: &[u8], tag: Tag) -> Option<Tlv<'_>> {
+pub fn find(buf: &[u8], tag: Tag) -> Option<Tlv<'_>> {
     TlvIter::new(buf).find(|t| t.tag == tag)
 }
 
 /// All TLVs of `buf` parse and fill it exactly.
-pub(crate) fn well_formed(buf: &[u8]) -> bool {
+pub fn well_formed(buf: &[u8]) -> bool {
     let mut it = TlvIter::new(buf);
     while let Ok(Some(_)) = it.next_tlv() {}
     !it.failed()
@@ -231,7 +231,7 @@ pub(crate) fn well_formed(buf: &[u8]) -> bool {
 
 /// Append the length octets of `len` (definite form, at most 3 length bytes:
 /// longer lengths are cut to 24 bits).
-pub(crate) fn encode_len(out: &mut Vec<u8>, len: usize) {
+pub fn encode_len(out: &mut Vec<u8>, len: usize) {
     let [.., b2, b1, b0] = (len as u32).to_be_bytes();
     match len_size(len) {
         1 => out.push(b0),
@@ -241,7 +241,7 @@ pub(crate) fn encode_len(out: &mut Vec<u8>, len: usize) {
     }
 }
 
-pub(crate) fn len_size(len: usize) -> usize {
+pub fn len_size(len: usize) -> usize {
     match len {
         0..=0x7F => 1,
         0x80..=0xFF => 2,
@@ -251,7 +251,7 @@ pub(crate) fn len_size(len: usize) -> usize {
 }
 
 /// tag || length || value
-pub(crate) fn tlv(tag: Tag, val: &[u8]) -> Vec<u8> {
+pub fn tlv(tag: Tag, val: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(tag.size() + len_size(val.len()) + val.len());
     tag.encode(&mut v);
     encode_len(&mut v, val.len());
@@ -264,7 +264,7 @@ pub(crate) fn tlv(tag: Tag, val: &[u8]) -> Vec<u8> {
 /// named bit.  None if it is no BIT STRING: no count, a count above 7 or
 /// one without a byte to hold the unused bits (X.690 8.6.2), unused bits
 /// that are not zero (DER, 11.2.1).
-pub(crate) fn get_bits(v: &[u8]) -> Option<u32> {
+pub fn get_bits(v: &[u8]) -> Option<u32> {
     /// the most unused bits of the last byte
     const UNUSED_MAX: u8 = 7;
     let (&unused, bytes) = v.split_first()?;
@@ -284,13 +284,13 @@ pub(crate) fn get_bits(v: &[u8]) -> Option<u32> {
 /// [`TlvBuilder::close`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "a constructed TLV is closed with its mark"]
-pub(crate) struct Mark(usize);
+pub struct Mark(usize);
 
 /// DER builder with a capacity limit: an operation that would exceed it is
 /// dropped, and so is every later one (the output stays what fitted before,
 /// which some answers use, see [`into_partial`](Self::into_partial)).
 #[derive(Debug, Clone)]
-pub(crate) struct TlvBuilder {
+pub struct TlvBuilder {
     buf: Vec<u8>,
     capacity: usize,
     overflowed: bool,
@@ -298,27 +298,32 @@ pub(crate) struct TlvBuilder {
 
 impl TlvBuilder {
     /// A builder of at most `capacity` bytes.
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         TlvBuilder { buf: Vec::new(), capacity, overflowed: false }
     }
 
     /// The bytes written.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.buf.len()
     }
 
+    /// Nothing written yet.
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     /// The capacity the builder was made with.
-    pub(crate) fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         self.capacity
     }
 
     /// The bytes written so far.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.buf
     }
 
     /// Err if an operation was dropped for the capacity.
-    pub(crate) fn check(&self) -> Result<(), Overflow> {
+    pub fn check(&self) -> Result<(), Overflow> {
         if self.overflowed {
             Err(Overflow)
         } else {
@@ -327,18 +332,18 @@ impl TlvBuilder {
     }
 
     /// The output, Err if an operation was dropped for the capacity.
-    pub(crate) fn finish(self) -> Result<Vec<u8>, Overflow> {
+    pub fn finish(self) -> Result<Vec<u8>, Overflow> {
         self.check()?;
         Ok(self.buf)
     }
 
     /// What was written, also after an overflow (the part that fitted).
-    pub(crate) fn into_partial(self) -> Vec<u8> {
+    pub fn into_partial(self) -> Vec<u8> {
         self.buf
     }
 
     /// Drop the output after its first `len` bytes.
-    pub(crate) fn truncate(&mut self, len: usize) {
+    pub fn truncate(&mut self, len: usize) {
         self.buf.truncate(len);
     }
 
@@ -352,7 +357,7 @@ impl TlvBuilder {
     }
 
     /// Open a constructed TLV; pass the mark to [`close`](Self::close).
-    pub(crate) fn open(&mut self, tag: Tag) -> Mark {
+    pub fn open(&mut self, tag: Tag) -> Mark {
         if self.reserve(tag.size() + 1).is_err() {
             return Mark(0); // never closed: the builder has overflowed
         }
@@ -365,7 +370,7 @@ impl TlvBuilder {
     /// Close the constructed TLV of `mark`: its length becomes that of what
     /// was written since it was opened.  A mark that [`truncate`](Self::truncate)
     /// cut away closes nothing (the output is then incomplete: an overflow).
-    pub(crate) fn close(&mut self, mark: Mark) {
+    pub fn close(&mut self, mark: Mark) {
         if self.overflowed {
             return;
         }
@@ -388,14 +393,14 @@ impl TlvBuilder {
     }
 
     /// Bytes as they are (an encoded TLV, or a part of one).
-    pub(crate) fn put_raw(&mut self, data: &[u8]) {
+    pub fn put_raw(&mut self, data: &[u8]) {
         if self.reserve(data.len()).is_ok() {
             self.buf.extend_from_slice(data);
         }
     }
 
     /// The TLV `tag` with value `val`.
-    pub(crate) fn put(&mut self, tag: Tag, val: &[u8]) {
+    pub fn put(&mut self, tag: Tag, val: &[u8]) {
         let h = tag.size() + len_size(val.len());
         if self.reserve(h + val.len()).is_err() {
             return;
@@ -406,7 +411,7 @@ impl TlvBuilder {
     }
 
     /// DER INTEGER (non-negative), minimal encoding.
-    pub(crate) fn put_uint(&mut self, tag: Tag, v: u32) {
+    pub fn put_uint(&mut self, tag: Tag, v: u32) {
         let [b3, b2, b1, b0] = v.to_be_bytes();
         let tmp = [0, b3, b2, b1, b0];
         let mut n = 1;
@@ -420,12 +425,12 @@ impl TlvBuilder {
     }
 
     /// The TLV `tag` with the bytes of `s`.
-    pub(crate) fn put_str(&mut self, tag: Tag, s: &str) {
+    pub fn put_str(&mut self, tag: Tag, s: &str) {
         self.put(tag, s.as_bytes())
     }
 
     /// DER BIT STRING from a mask (bit 0 = the first named bit), trailing zero bits trimmed.
-    pub(crate) fn put_bits(&mut self, tag: Tag, mask: u32, nbits: u32) {
+    pub fn put_bits(&mut self, tag: Tag, mask: u32, nbits: u32) {
         let mut tmp = [0u8; 5];
         let mut last = None;
         for i in 0..nbits.min(32) {

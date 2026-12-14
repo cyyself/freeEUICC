@@ -299,6 +299,49 @@ fn api_tables() {
 
 // ------------------------------------------------------------ TestApplet
 
+/// A command sent as its header only (a T=0 transport): an applet's case 2
+/// command gets no data, its case 3 command receives it when the applet asks
+/// (setIncomingAndReceive), through the transport's DataFetch
+#[test]
+fn data_on_demand() {
+    use crate::apdu::Sw;
+    use crate::transport::apdu::{CommandData, DataFetch, Header};
+    use crate::transport::Interface::Terminal;
+    struct Fetch(Vec<u8>, usize);
+    impl DataFetch for Fetch {
+        fn fetch(&mut self, buf: &mut [u8]) -> bool {
+            self.1 += 1;
+            buf.len() == self.0.len() && {
+                buf.copy_from_slice(&self.0);
+                true
+            }
+        }
+    }
+    let (_g, mut e) = card();
+    let e = &mut *e;
+    let pkg = e.rt(|r| r.load_package(TEST_APPLET, None)).unwrap();
+    assert!(e.rt(|r| r.install_applet(pkg, AID1, AID1, &[], LifeCycle::SELECTABLE)).is_ok());
+    e.set_terminal_active(true);
+    e.reset_interface(Terminal);
+    assert_eq!(e.transceive(Terminal, &h("00A4040006F00000000101"), 300).unwrap(), h("6102")); // its FCI waits
+    let header = |ins: u8, p3: u8| Header::new([0x80, ins, 0, 0, p3]);
+    assert_eq!(e.command_case(&header(0x03, 2)), CommandData::OnDemand, "only the applet can tell");
+    // case 2: the applet sends, nothing is received
+    let mut f = Fetch(Vec::new(), 0);
+    let r = e.transceive_header(Terminal, header(0x02, 2), None, Some(&mut f));
+    assert_eq!((r.sw, r.data.len(), f.1), (Sw::OK, 2, 0));
+    // case 3: received on demand, then stored by the applet
+    let mut f = Fetch(h("AABB"), 0);
+    let r = e.transceive_header(Terminal, header(0x03, 2), None, Some(&mut f));
+    assert_eq!((r.sw, f.1), (Sw::OK, 1));
+    let r = e.transceive_header(Terminal, header(0x04, 2), None, Some(&mut Fetch(Vec::new(), 0)));
+    assert_eq!((r.sw, r.data), (Sw::OK, h("AABB")));
+    // the terminal does not deliver: APDUException.IO_ERROR
+    let mut f = Fetch(h("11"), 0);
+    assert_eq!(e.transceive_header(Terminal, header(0x01, 3), None, Some(&mut f)).sw, Sw::UNKNOWN);
+    e.rt(|r| r.delete_slot(None));
+}
+
 #[test]
 fn testapplet() {
     let (_g, mut e) = card();
@@ -1722,11 +1765,11 @@ fn debug_case() {
 
 /// call an API native directly (no bytecode): Ok(result) or Err((exception class token, reason))
 fn api(e: &mut Euicc, cls: &str, sig: &str, args: &[i16]) -> Result<i32, (u16, i16)> {
-    let mut a = args.to_vec();
+    let a = args.to_vec();
     let (call, x) = e.rt(|r| {
         let mut t = r.testing();
         t.take_exception();
-        let call = t.call_native(cls, sig, &mut a).unwrap_or_else(|| panic!("no native {cls}.{sig}"));
+        let call = t.call_native(cls, sig, &a).unwrap_or_else(|| panic!("no native {cls}.{sig}"));
         (call, t.take_exception())
     });
     match x {
@@ -2499,7 +2542,7 @@ fn crypto_natives_random_arguments() {
         let (call, x) = e.rt(|r| {
             let mut t = r.testing();
             t.take_exception();
-            let call = t.call_native(cls, m.sig, &mut a).expect("a crypto native");
+            let call = t.call_native(cls, m.sig, &a).expect("a crypto native");
             (call, t.take_exception())
         });
         calls += 1;

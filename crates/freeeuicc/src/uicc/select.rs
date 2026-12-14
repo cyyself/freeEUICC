@@ -140,8 +140,8 @@ pub(super) fn names_aid(partial: &[u8], aid: &[u8]) -> bool {
     partial.len() >= AID_MIN_LEN && aid.starts_with(partial)
 }
 
-/// The native application SELECT by this AID reaches: the ISD-R (its full
-/// AID only, like commercial eUICCs), the ECASD, the ISD; with its AID.
+/// The card's native application SELECT by this AID reaches: the ISD-R (its
+/// full AID only, like commercial eUICCs), the ECASD, the ISD; with its AID.
 fn native_application(aid: &[u8]) -> Option<(App, &'static [u8])> {
     if aid == AID_ISDR {
         Some((App::IsdR, &AID_ISDR))
@@ -151,6 +151,14 @@ fn native_application(aid: &[u8]) -> Option<(App, &'static [u8])> {
         Some((App::Isd, &AID_ISD))
     } else {
         None
+    }
+}
+
+impl Euicc {
+    /// The extension's native application this AID selects: its number and
+    /// full AID.
+    pub(super) fn extension_application(&self, aid: &[u8]) -> Option<(u8, Vec<u8>)> {
+        self.ext.as_deref().and_then(|ext| ext.application(aid))
     }
 }
 
@@ -217,6 +225,9 @@ impl Euicc {
                 }
                 if let Some((app, aid)) = native_application(data) {
                     return Ok(self.select_native(channel, app, aid, control, omax));
+                }
+                if let Some((app, aid)) = self.extension_application(data) {
+                    return Ok(self.select_native(channel, App::Extension(app), &aid, control, omax));
                 }
                 self.fs.find_adf(data)
             }
@@ -345,10 +356,17 @@ impl Euicc {
             App::IsdR => Some(&AID_ISDR),
             App::Ecasd => Some(&AID_ECASD),
             App::Isd => Some(&AID_ISD),
-            App::Applet(_) => None,
+            App::Applet(_) | App::Extension(_) => None,
         };
         if own.is_some_and(|own| !names_aid(aid, own)) && !crate::c_compat() {
             return Err(Sw::FILE_NOT_FOUND);
+        }
+        if let App::Extension(_) = app {
+            // the AID must name the channel's application (as it was selected: the
+            // extension may not offer it any more)
+            if !names_aid(aid, &self.uicc.channel(channel).ext_aid) {
+                return Err(Sw::FILE_NOT_FOUND);
+            }
         }
         if app != App::None {
             self.adf_session_end(channel);
@@ -373,9 +391,22 @@ impl Euicc {
     ) -> Response {
         self.adf_session_end(channel); // the ADF's session ends with another application
         let c = self.uicc.channel_mut(channel);
-        c.app = app;
+        let before = core::mem::replace(&mut c.app, app);
+        c.ext_aid = if matches!(app, App::Extension(_)) { aid.to_vec() } else { Vec::new() };
         if app == App::IsdR {
             self.uicc.stores[channel.interface.index()].reset_channel(channel); // a command collected there ends
+        }
+        if let (Some(ext), Some(ch)) = (self.ext.as_deref_mut(), channel.public()) {
+            // another of the extension's applications: the one before is left first
+            // (one that is not the extension's is told by process_command)
+            if let (App::Extension(m), App::Extension(_)) = (before, app) {
+                if before != app {
+                    ext.application_deselected(m, ch);
+                }
+            }
+            if let App::Extension(n) = app {
+                ext.application_selected(n, ch);
+            }
         }
         Response::ok(if control.wants_fcp() { self.native_fci(aid, omax) } else { Vec::new() })
     }
@@ -418,6 +449,7 @@ impl Euicc {
                 let aid = match c.app {
                     App::Adf(adf) => self.fs.node(adf).map_or(&[][..], |n| n.aid()),
                     App::IsdR => &AID_ISDR[..],
+                    App::Extension(_) => &c.ext_aid[..],
                     _ => return Err(Sw::INCORRECT_P1P2), // no current application
                 };
                 Ok(Response::ok(tlv::tlv(fs::tag::DF_NAME, aid)))

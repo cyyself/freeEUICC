@@ -186,7 +186,7 @@ pub(crate) fn profile_key(slot: SlotId, record: SlotRecord) -> String {
 /// Why a profile operation was refused, with the result code of its ES10c
 /// response (SGP.22 5.7.16 - 5.7.21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProfileError {
+pub enum ProfileError {
     /// iccidOrAidNotFound / iccidNotFound (1)
     NotFound,
     /// profileNotInDisabledState (2)
@@ -205,7 +205,7 @@ pub(crate) enum ProfileError {
 
 impl ProfileError {
     /// The result code of the ES10c response.
-    pub(crate) fn code(self) -> u32 {
+    pub fn code(self) -> u32 {
         match self {
             ProfileError::NotFound | ProfileError::NothingToDelete => 1,
             ProfileError::NotDisabled | ProfileError::NotEnabled => 2,
@@ -227,6 +227,22 @@ impl fmt::Display for ProfileError {
             ProfileError::NotStored => "profile not stored",
         })
     }
+}
+
+/// An installed profile as the card's user sees it ([`Euicc::profiles`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileInfo {
+    /// The ICCID (BCD, nibbles swapped, as stored).
+    pub iccid: [u8; ICCID_LEN],
+    /// The profile is enabled.
+    pub enabled: bool,
+    /// The profile class (SGP.22 2.9.3: 0 test, 1 provisioning, 2 operational).
+    pub class: u8,
+    /// The nickname (empty: none).
+    pub nickname: Vec<u8>,
+    /// The profile name and the service provider name of its metadata.
+    pub name: Option<Vec<u8>>,
+    pub service_provider_name: Option<Vec<u8>>,
 }
 
 /// What a slot holds (the record's first byte).
@@ -883,7 +899,7 @@ impl ProfileTable {
     }
 
     /// Tests: mark `slot` installed (or free) without anything else.
-    #[cfg(all(test, javacard))]
+    #[cfg(test)]
     pub(crate) fn set_installed_for_test(&mut self, slot: SlotId, installed: bool) {
         self.slots[slot.index()].slot_use = if installed { SlotUse::Installed } else { SlotUse::Free };
     }
@@ -944,6 +960,9 @@ impl Euicc {
 
     /// Activate the file system of the enabled profile (or the empty MF).
     pub(crate) fn activate_profile_fs(&mut self) {
+        if self.fs_deferred {
+            return; // (a factory reset builds it once, at its end)
+        }
         let enabled = self.profiles.enabled();
         if !self.fs.nodes.is_empty() && self.fs.dirty {
             self.flush();
@@ -964,11 +983,70 @@ impl Euicc {
                 Err(_) => loge!("cannot load file system of profile {}", slot),
             }
         }
+        // no profile enabled: the fallback profile, if the extension gave one, in RAM
+        // only (without a slot it is never written back), else the empty MF (as for
+        // an enabled profile whose file system was not read)
+        self.fallback_stale = false;
+        if let Some(fallback) = self.fallback.as_ref().filter(|_| enabled.is_none()) {
+            match crate::saip::build_fs(&fallback.package, None) {
+                Ok(im) => {
+                    self.fs.activate(im, None);
+                    self.fs.fallback = true;
+                    self.write_fallback_files();
+                    self.file_system_changed();
+                    logi!("no profile enabled: the fallback profile presented");
+                    return;
+                }
+                Err(e) => loge!("the fallback profile was not built: {}", e),
+            }
+        }
         if let Ok(im) = self.empty_file_system() {
             self.fs.activate(im, None);
         }
         self.file_system_changed();
         logi!("no profile active");
+    }
+
+    /// The fallback profile's file contents, into its file system.
+    fn write_fallback_files(&mut self) {
+        let Some(fallback) = self.fallback.as_ref() else { return };
+        for f in &fallback.files {
+            let df = match f.adf.as_deref() {
+                Some(aid) => self.fs.find_adf(aid),
+                None => self.fs.mf(),
+            };
+            let Some(node) = df.and_then(|df| self.fs.find_child(df, f.fid)) else { continue };
+            let typ = self.fs[node].typ;
+            if !(typ == crate::uicc::fs::FileType::Transparent || typ.has_records()) {
+                continue; // (a BER-TLV file's content is its objects)
+            }
+            let content = self.fs.content_mut(node);
+            if let Some(start) = content.get_mut(..f.content.len()) {
+                start.copy_from_slice(&f.content);
+            }
+        }
+    }
+
+    /// The profile presented while none is enabled (None: the empty MF).  If it
+    /// changes that, it is presented now, or with a terminal session going on
+    /// after the REFRESH the card asks the terminal for.
+    pub fn set_fallback_profile(&mut self, fallback: Option<crate::extension::FallbackProfile>) {
+        if self.fallback == fallback {
+            return;
+        }
+        self.fallback = fallback;
+        if self.profiles.enabled().is_some() || self.fs_deferred {
+            if self.fs.fallback {
+                self.fallback_stale = true; // the one presented (until the REFRESH) is not this
+            }
+            return; // presented the next time no profile is (or by the factory reset)
+        }
+        if self.terminal_profile_received() && self.terminal_active() {
+            self.fallback_stale = true;
+            self.request_refresh(); // swapped at the reset (card_reset)
+        } else {
+            self.activate_profile_fs();
+        }
     }
 
     /// Switch the presented file system now, or via REFRESH at the next reset.
@@ -1024,6 +1102,58 @@ impl Euicc {
         logi!("profile slot {} disabled", slot);
         self.apply_profile_change(refresh);
         Ok(())
+    }
+
+    /// The installed profiles.
+    pub fn profiles(&self) -> Vec<ProfileInfo> {
+        let field = |p: &Profile, t| p.metadata_field(t).map(|f| f.val.to_vec());
+        self.profiles
+            .installed()
+            .map(|(_, p)| ProfileInfo {
+                iccid: *p.iccid(),
+                enabled: p.is_enabled(),
+                class: p.class().value(),
+                nickname: p.nickname().to_vec(),
+                name: field(p, tag::PROFILE_NAME),
+                service_provider_name: field(p, tag::SERVICE_PROVIDER_NAME),
+            })
+            .collect()
+    }
+
+    /// The profile whose files the card presents: the enabled one, or until
+    /// the reset a REFRESH asks for the one enabled before; None: no profile
+    /// (the fallback profile or the empty file system).
+    pub fn presented_profile(&self) -> Option<ProfileInfo> {
+        let slot = self.fs.slot?;
+        self.profiles()
+            .into_iter()
+            .find(|p| self.profiles.installed_profile(slot).is_some_and(|q| *q.iccid() == p.iccid))
+    }
+
+    /// The fallback profile ([`Euicc::set_fallback_profile`]) is presented.
+    pub fn fallback_presented(&self) -> bool {
+        self.fs.fallback
+    }
+
+    /// The slot of the installed profile with this ICCID.
+    fn slot_of(&self, iccid: &[u8; ICCID_LEN]) -> Result<SlotId, ProfileError> {
+        self.profiles.installed().find(|(_, p)| p.iccid() == iccid).map(|(s, _)| s).ok_or(ProfileError::NotFound)
+    }
+
+    /// Enable the profile with this ICCID, as ES10c.EnableProfile does: the
+    /// enabled one disabled, the notifications queued; with `refresh` (or a
+    /// terminal session going on) the terminal is asked to reset the card.
+    pub fn enable_profile_by_iccid(&mut self, iccid: &[u8; ICCID_LEN], refresh: bool) -> Result<(), ProfileError> {
+        let slot = self.slot_of(iccid)?;
+        self.enable_profile(slot, refresh || self.terminal_active())
+    }
+
+    /// Disable the enabled profile with this ICCID, as ES10c.DisableProfile does
+    /// (with `refresh`, or a terminal session going on, the terminal is asked to
+    /// reset the card).
+    pub fn disable_profile_by_iccid(&mut self, iccid: &[u8; ICCID_LEN], refresh: bool) -> Result<(), ProfileError> {
+        let slot = self.slot_of(iccid)?;
+        self.disable_profile(slot, refresh || self.terminal_active())
     }
 
     /// Delete the disabled profile in `slot` (ES10c.DeleteProfile).

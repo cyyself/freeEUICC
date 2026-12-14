@@ -498,7 +498,7 @@ fn run_op(e: &mut Euicc, op: &str, a: &[&str]) -> String {
             for (i, x) in a[2..2 + n].iter().enumerate() {
                 args[i] = x.parse().unwrap();
             }
-            let call = e.rt(|r| r.testing().call_uicc_native(name, &mut args[..n])).expect(name);
+            let call = e.rt(|r| r.testing().call_uicc_native(name, &args[..n])).expect(name);
             let ex = take_exception(e);
             e.rt(|r| r.testing().unpark());
             format!("{} {} {}", u8::from(call.failed), call.ret as i16, ex)
@@ -703,6 +703,34 @@ fn stale_handles_keep_the_registration() {
     // triggered again: the ToolkitInterface asked for (and cached) again
     assert_eq!(e.rt(|r| r.toolkit().menu_selection(0x80, false)), Some(ToolkitSession::Waiting));
     assert!(stored("jtk")[objects + 2..objects + 4] != [0; 2]);
+    sim::remove();
+}
+
+/// A MENU SELECTION while a command of the card's waits to be fetched: that
+/// command is dropped, and the applet whose item it is gets its proactive
+/// handler (its DISPLAY TEXT is the one fetched)
+#[test]
+fn menu_selection_drops_an_unfetched_command() {
+    use crate::toolkit::text::text_string;
+    use crate::toolkit::{CommandType, Device, Qualifier, Tag};
+    let (_g, mut e) = card();
+    let e = &mut *e;
+    // Hello STK installed (its items 11 Echo, 80 Hello STK), the TERMINAL PROFILE, a
+    // dialog of its through
+    let hello: Vec<&str> = V_HELLO.lines().take(23).collect();
+    assert!(hello[5].starts_with("apdu 8010") && hello[22].starts_with("apdu 0070800100 "));
+    let fails = replay(e, &hello.join("\n"));
+    assert!(fails.is_empty(), "{fails:?}");
+    let mut c = e.toolkit_command(CommandType::DisplayText, Qualifier::NONE, Device::Display);
+    c.put(Tag::TEXT_STRING, &text_string(b"Old", false));
+    assert!(e.toolkit_send(&c) && e.proactive_pending());
+    let (_, sw) = apdu(e, &h("80C2000009D30782020181900180"));
+    assert_eq!(sw >> 8, 0x91, "{sw:04X}");
+    assert_eq!(take_exception(e), "-");
+    let (command, sw) = apdu(e, &h(&format!("80120000{:02X}", sw & 0xFF)));
+    assert_eq!(sw, 0x9000);
+    let text = b"Hello STK";
+    assert!(command.windows(text.len()).any(|w| w == text), "the applet's: {command:02X?}");
     sim::remove();
 }
 

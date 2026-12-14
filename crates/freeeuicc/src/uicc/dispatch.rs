@@ -182,6 +182,28 @@ fn card_level(cla: Cla, ins: Ins) -> bool {
     cla.is_uicc_proprietary() && CARD_LEVEL.contains(&ins)
 }
 
+/// The commands the card answers itself on a channel of an extension's
+/// application ([`Extension::application_command`](crate::extension::Extension::application_command)).
+fn card_answers_for_extension(ins: Ins) -> bool {
+    matches!(
+        ins,
+        Ins::MANAGE_CHANNEL
+            | Ins::SELECT
+            | Ins::STATUS
+            | Ins::TERMINAL_CAPABILITY
+            | Ins::TERMINAL_PROFILE
+            | Ins::ENVELOPE
+            | Ins::FETCH
+            | Ins::TERMINAL_RESPONSE
+    )
+}
+
+/// A command of the class it is not a command of: unknown to the card ('6D00').
+fn other_class(cla: Cla, ins: Ins) -> bool {
+    let other: &[Ins] = if cla.is_interindustry() { &PROPRIETARY_ONLY } else { &INTERINDUSTRY_ONLY };
+    other.contains(&ins)
+}
+
 impl Euicc {
     /// One command APDU (short, case 1 to 4) on the current interface: its
     /// response, at most `max` bytes with SW1 SW2 (`max` at least 2).
@@ -201,7 +223,19 @@ impl Euicc {
             None => ChannelId::logical(self.uicc.interface, cmd.cla.channel()),
         };
         let ef_before = addressed.and_then(|c| self.uicc.channel(c).ef);
+        let app_before = addressed.map(|c| self.uicc.channel(c).app);
+        let ext_generation = self.ext_generation;
         let answer = self.dispatch(&cmd, omax);
+        if let (Some(c), Some(App::Extension(n)), true) = (addressed, app_before, ext_generation == self.ext_generation) {
+            // the extension's application is no longer the channel's (another one
+            // selected, terminated); a channel closed is told by channel_closed,
+            // another of the extension's applications by its selection (select_native)
+            let now = self.uicc.channel(c);
+            let still = matches!(now.app, App::Extension(_)) || !now.open;
+            if let (false, Some(ext), Some(ch)) = (still, self.ext.as_deref_mut(), c.public()) {
+                ext.application_deselected(n, ch);
+            }
+        }
         if let Some(c) = addressed {
             let channel = self.uicc.channel_mut(c);
             if channel.transfer.is_some() && (cmd.ins == Ins::SELECT || channel.ef != ef_before) {
@@ -232,11 +266,26 @@ impl Euicc {
         response
     }
 
-    /// What P3 of a command header is (ISO/IEC 7816-3 12.2): a header alone
-    /// cannot tell case 2 from case 3 (a compact OTA script's commands, ETSI TS
-    /// 102 226), the card has to know its commands.
-    pub(crate) fn command_case(&self, header: &Header) -> CommandData {
+    /// What P3 of a command header on the terminal interface is (ISO/IEC
+    /// 7816-3 12.2): a header alone cannot tell case 2 from case 3 (a T=0
+    /// transport's command, a compact OTA script's), the card has to know its
+    /// commands; for an applet's own commands only the applet can tell
+    /// ([`CommandData::OnDemand`]: [`Euicc::transceive_header`]).
+    pub fn command_case(&self, header: &Header) -> CommandData {
         let (cla, ins) = (Cla(header.cla), header.ins);
+        // GET RESPONSE, and a command re-issued after '6Cxx' (whatever its INS):
+        // P3 is Le
+        if header.is_get_response() || self.responses.is_reissue(self.command_interface(), header) {
+            return CommandData::None;
+        }
+        // an application of the extension's: it may know its commands (not the
+        // card's own, nor a SIM class one: the card answers those)
+        if let (Some(n), Some(ext), false) = (self.extension_channel(cla), self.ext.as_deref(), card_answers_for_extension(ins)) {
+            let lc = |yes: bool| if yes { CommandData::Lc } else { CommandData::None };
+            if let Some(has_data) = ext.application_command_has_data(n, header.to_bytes()) {
+                return lc(has_data && header.p3 != 0);
+            }
+        }
         let lc = |yes: bool| if yes { CommandData::Lc } else { CommandData::None };
         let applet = self.applet_channel(cla) && !cla.is_sim();
         let selects_aid = ins == Ins::SELECT && SelectBy::from_p1(header.p1) == Some(SelectBy::DfName);
@@ -307,9 +356,10 @@ impl Euicc {
             return Err(Sw::CLA_NOT_SUPPORTED);
         }
         // the commands of the other class are unknown ('6D00'), on an applet's
-        // channel they are the applet's
-        let other_class: &[Ins] = if cmd.cla.is_interindustry() { &PROPRIETARY_ONLY } else { &INTERINDUSTRY_ONLY };
-        if !self.applet_channel(cmd.cla) && other_class.contains(&cmd.ins) {
+        // channel they are the applet's, on the extension's the extension may
+        // know them (uicc_command)
+        let application = self.applet_channel(cmd.cla) || self.extension_channel(cmd.cla).is_some();
+        if !application && other_class(cmd.cla, cmd.ins) {
             return Err(Sw::INS_NOT_SUPPORTED);
         }
         ChannelId::logical(interface, cmd.cla.channel())
@@ -335,9 +385,13 @@ impl Euicc {
         !self.fs.is_empty() && self.fs.find_adf(aid).is_some()
     }
 
-    /// SELECT by AID reaches a native application or an ADF of the profile.
+    /// SELECT by AID reaches a native application (the card's, the
+    /// extension's) or an ADF of the profile.
     fn native_select_target(&self, aid: &[u8]) -> bool {
-        names_aid(aid, &AID_ISDR) || names_aid(aid, &AID_ECASD) || self.names_adf(aid)
+        names_aid(aid, &AID_ISDR)
+            || names_aid(aid, &AID_ECASD)
+            || self.extension_application(aid).is_some()
+            || self.names_adf(aid)
     }
 
     /// Where the command goes on the channel.  An applet deleted with its
@@ -354,9 +408,10 @@ impl Euicc {
         // SELECT is interindustry: a proprietary-class 'A4' on an applet's channel is the applet's
         let selects_aid = cmd.selects_application();
         if selects_aid {
-            // the ISD-R, the ECASD and the profile's ADFs win over applets with the same AID
+            // the ISD-R, the ECASD, the extension's applications and the profile's
+            // ADFs win over applets with the same AID
             let aid = cmd.data;
-            let reserved = names_aid(aid, &AID_ISDR) || names_aid(aid, &AID_ECASD) || self.names_adf(aid);
+            let reserved = self.native_select_target(aid);
             if !reserved {
                 if let Some(applet) = self.jc_find_applet(aid, self.fs.slot) {
                     return Route::SelectApplet(applet);
@@ -441,11 +496,38 @@ impl Euicc {
         }
     }
 
+    /// A command to the extension's application `app`: its answer, None if it
+    /// leaves the command to the card.
+    fn extension_command(&mut self, channel: ChannelId, app: u8, cmd: &Command<'_>, omax: usize) -> Option<CmdResult> {
+        let ch = channel.public()?;
+        let ext = self.ext.as_deref_mut()?;
+        let command = crate::extension::Command {
+            cla: cmd.cla.0,
+            ins: cmd.ins.0,
+            p1: cmd.p1,
+            p2: cmd.p2,
+            data: cmd.data,
+            le: cmd.le,
+        };
+        Some(ext.application_command(app, ch, &command, omax)?.map(Response::ok))
+    }
+
     /// The card's command: of the native application selected on the
     /// channel, the toolkit's, or a file command.
     fn uicc_command(&mut self, channel: ChannelId, cmd: &Command<'_>, omax: usize) -> CmdResult {
         let app = self.uicc.channel(channel).app;
         let terminal = self.uicc.interface == Interface::Terminal;
+        // the extension's application: what the card does not answer itself
+        if let App::Extension(n) = app {
+            if !card_answers_for_extension(cmd.ins) {
+                if let Some(answer) = self.extension_command(channel, n, cmd, omax) {
+                    return answer;
+                }
+            }
+            if self.uicc.private.is_none() && other_class(cmd.cla, cmd.ins) {
+                return Err(Sw::INS_NOT_SUPPORTED); // (not the extension's either)
+            }
+        }
         match cmd.ins {
             Ins::MANAGE_CHANNEL => self.manage_channel(channel, cmd, omax),
             Ins::SELECT => {

@@ -15,6 +15,8 @@ use crate::{logi, Euicc};
 pub(super) const REFRESH_UICC_RESET: [u8; 11] = [0xD0, 0x09, 0x81, 0x03, 0x01, 0x01, 0x04, 0x82, 0x02, 0x81, 0x82];
 /// The type of command of REFRESH (TS 102 223 9.4).
 const TYPE_REFRESH: u8 = 0x01;
+/// REFRESH's command qualifier: UICC reset (TS 102 223 8.6).
+const UICC_RESET: u8 = 0x04;
 /// The longest proactive command: '91xx' announces at most 255 bytes.
 const COMMAND_MAX: usize = 255;
 /// The length of a proactive command in a second byte (more than 127 bytes).
@@ -29,6 +31,9 @@ pub(super) struct Proactive {
     command: Vec<u8>,
     /// a fetched REFRESH waits for its TERMINAL RESPONSE (or the reset)
     refresh_fetched: bool,
+    /// the terminal performed a REFRESH (UICC reset): the card reset follows, and
+    /// the toolkit's system commands are the next session's
+    reset_awaited: bool,
 }
 
 impl Proactive {
@@ -36,6 +41,7 @@ impl Proactive {
     pub(super) fn clear(&mut self) {
         self.command.clear();
         self.refresh_fetched = false;
+        self.reset_awaited = false;
     }
 }
 
@@ -70,17 +76,30 @@ impl Euicc {
         // the REFRESH replaces whatever was pending: a parked toolkit applet must
         // not resume and overwrite it (its late TERMINAL RESPONSE is then stale)
         self.jc_tk_reset();
-        if !self.uicc.proactive.command.is_empty() {
-            self.stk_command_dropped(); // the card's system command, not fetched: never answered
+        // the card's command, fetched or not: no longer waited for (its late
+        // TERMINAL RESPONSE is a stale one; a system command is sent again in the
+        // terminal's next session).  (The C core dropped one not fetched only.)
+        if !self.uicc.proactive.command.is_empty() || !crate::c_compat() {
+            self.stk_command_dropped();
         }
         let p = &mut self.uicc.proactive;
         p.command.clear();
         p.command.extend_from_slice(&REFRESH_UICC_RESET);
     }
 
-    /// A proactive command is pending for the terminal.
-    pub(crate) fn proactive_pending(&self) -> bool {
+    /// A proactive command is pending for the terminal (it has not fetched it).
+    pub fn proactive_pending(&self) -> bool {
         !self.uicc.proactive.command.is_empty() && self.uicc.terminal_profile_received
+    }
+
+    /// The pending command (not fetched) is dropped: none is pending.
+    pub(crate) fn drop_proactive_command(&mut self) {
+        self.uicc.proactive.command.clear();
+    }
+
+    /// The terminal performed a REFRESH (UICC reset): the card reset follows.
+    pub(crate) fn proactive_reset_awaited(&self) -> bool {
+        self.uicc.proactive.reset_awaited
     }
 
     /// A fetched REFRESH awaits its TERMINAL RESPONSE.
@@ -100,7 +119,7 @@ impl Euicc {
     }
 
     /// The type of command of the pending proactive command (TS 102 223 9.4).
-    pub(crate) fn proactive_pending_type(&self) -> Option<u8> {
+    pub fn proactive_pending_type(&self) -> Option<u8> {
         self.proactive_pending().then(|| command_type(&self.uicc.proactive.command)).flatten()
     }
 
@@ -141,7 +160,21 @@ impl Euicc {
         if self.uicc.interface != Interface::Terminal {
             return Err(Sw::CONDITIONS_NOT_SATISFIED);
         }
-        self.uicc.proactive.refresh_fetched = false;
+        // the REFRESH answered (or a response the card cannot read): no longer
+        // outstanding; one to another command leaves it so
+        // (COMMAND DETAILS, '01' with or without the comprehension bit, comes first)
+        let details = crate::tlv::Tlv::parse(data).filter(|t| t.tag.0 & 0x7F == 0x01).map(|t| t.val);
+        let outstanding = self.uicc.proactive.refresh_fetched;
+        if details.is_none_or(|d| d.get(1) == Some(&TYPE_REFRESH)) {
+            self.uicc.proactive.refresh_fetched = false;
+        }
+        // a UICC reset the terminal performs (the REFRESH it fetched, not a stale
+        // response): the card session ends with it
+        let performed = super::stk::TerminalResponse::parse(data)
+            .is_some_and(|r| r.details[1] == TYPE_REFRESH && r.details[2] == UICC_RESET && r.result.is_performed());
+        if outstanding && performed && !crate::c_compat() {
+            self.uicc.proactive.reset_awaited = true;
+        }
         self.stk_terminal_response(data)
     }
 }

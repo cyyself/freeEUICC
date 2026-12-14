@@ -626,8 +626,10 @@ impl IndexMut<NodeId> for Image {
 pub(crate) struct State {
     image: Image,
     /// profile slot of the image, None for one kept in RAM only (the empty
-    /// file system)
+    /// file system, the fallback profile's)
     pub(crate) slot: Option<SlotId>,
+    /// the fallback profile's ([`crate::extension::FallbackProfile`])
+    pub(crate) fallback: bool,
     /// changed since it was stored
     pub(crate) dirty: bool,
     /// when it became dirty ([`Platform::millis`](crate::platform::Platform::millis))

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use crate::apdu::Response;
 use crate::platform::{plat, Hex};
-use crate::transport::apdu::{self, ApduCard};
+use crate::transport::apdu::{self, ApduCard, DataFetch, Header};
 use crate::transport::Interface;
 use crate::{logd, loge, logi, logw, Config, Euicc};
 
@@ -60,10 +60,13 @@ impl Euicc {
     }
 
     /// A card reset: a new session of the terminal interface.  Activates
-    /// another file system if the enabled profile changed (REFRESH).
+    /// another file system if the enabled profile changed (REFRESH), or the
+    /// fallback profile did.
     pub fn card_reset(&mut self) {
         let enabled = self.profiles.enabled();
-        if self.fs.slot != enabled || self.fs.is_empty() {
+        let fallback_changed =
+            enabled.is_none() && (self.fs.fallback != self.fallback.is_some() || self.fallback_stale);
+        if self.fs.slot != enabled || self.fs.is_empty() || fallback_changed {
             self.profiles.clear_refresh_pending();
             self.activate_profile_fs();
         }
@@ -150,6 +153,15 @@ impl Euicc {
 
     /// Delete all profiles, notifications and settings.
     pub fn factory_reset(&mut self) {
+        if self.ext_busy {
+            // in a call of the extension's: the whole reset when it returns (the
+            // extension then in the card is reset with it)
+            self.ext_reset = true;
+            return;
+        }
+        // the file system is built once, at the end (not as the presented profile is
+        // erased, nor as the extension sets its fallback profile)
+        self.fs_deferred = true;
         for slot in crate::rsp::profiles::SlotId::all() {
             self.erase_profile(slot);
         }
@@ -162,7 +174,12 @@ impl Euicc {
         let _ = plat().storage_erase(KEY_CARD_STATE);
         self.fs.dirty = false;
         self.profiles.load(&self.cfg.default_dp_address);
+        self.with_extension((), |ext, card| ext.factory_reset(card)); // its state too
+        self.fs_deferred = false;
         self.activate_profile_fs();
+        if self.terminal_profile_received() && self.terminal_active() {
+            self.request_refresh(); // the terminal reads the files again
+        }
         self.rsp_session_reset();
         self.reset_interface(Interface::HostA);
         self.reset_interface(Interface::HostB);
@@ -242,6 +259,81 @@ fn iccid_digits(bcd: &[u8]) -> String {
     bcd.iter().flat_map(|&b| [b & 0x0F, b >> 4]).filter(|&d| d <= 9).map(|d| char::from(b'0' + d)).collect()
 }
 
+/// The [`DataFetch`] of the command being processed, reachable by the Java
+/// Card runtime while that command runs (set by [`ApduCard::process_apdu`]).
+///
+/// The pointer is valid while it is set: `process_apdu` sets it for the
+/// extent of one command, from a borrow that outlives the call, and a guard
+/// puts the earlier value back when the call ends (also by unwinding); a
+/// nested command without one masks it.  The extension's callbacks, which get
+/// the card (and could move it elsewhere), run with it taken out
+/// ([`Euicc::with_extension`]): a card moved out of its place never holds it.
+#[derive(Default)]
+pub(crate) struct FetchSlot(pub(crate) Option<*mut (dyn DataFetch + 'static)>);
+
+// SAFETY: the pointer is only set for the duration of one `process_apdu` call,
+// on the thread that has the card.
+unsafe impl Send for FetchSlot {}
+
+/// Puts the card's earlier [`FetchSlot`] back when a command ends.
+struct RestoreFetch<'a> {
+    card: &'a mut Euicc,
+    earlier: Option<*mut (dyn DataFetch + 'static)>,
+}
+
+impl Drop for RestoreFetch<'_> {
+    fn drop(&mut self) {
+        self.card.fetch.0 = self.earlier.take();
+    }
+}
+
+impl Euicc {
+    /// The command data of the command being processed, received on demand;
+    /// None if it has none to receive.
+    #[cfg_attr(not(javacard), allow(dead_code))] // the Java Card runtime's
+    pub(crate) fn fetch_data(&mut self, len: usize) -> Option<Vec<u8>> {
+        let p = self.fetch.0?;
+        let mut buf = alloc::vec![0u8; len];
+        // SAFETY: set by `process_apdu` from a `&mut dyn DataFetch` that outlives
+        // the call, cleared before it returns; the object is the transport's.
+        unsafe { (*p).fetch(&mut buf) }.then_some(buf)
+    }
+
+    /// A command data can be received on demand now.
+    #[cfg_attr(not(javacard), allow(dead_code))] // the Java Card runtime's
+    pub(crate) fn fetch_available(&self) -> bool {
+        self.fetch.0.is_some()
+    }
+
+    /// One command whose data may come later (a T=0 transport's command
+    /// header): `data` if the transport has it ([`Euicc::command_case`]:
+    /// [`apdu::CommandData::Lc`]), else `fetch` gives it when the applet the command
+    /// goes to asks for it.  The answer as a T=0 reader passes it on
+    /// ([`Euicc::transceive`]).
+    pub fn transceive_header(
+        &mut self,
+        iface: Interface,
+        header: Header,
+        data: Option<&[u8]>,
+        fetch: Option<&mut dyn DataFetch>,
+    ) -> Response {
+        self.on_interface(iface, |e| apdu::command(e, &header, data, fetch))
+    }
+
+    /// One command APDU (short: case 1 to 4) on interface `iface`, as a
+    /// transport of whole APDUs (ISO/IEC 7816-3 T=1) passes it
+    /// ([`apdu::command_t1`]): its response data with the status word, no
+    /// '61xx' / '6Cxx' procedure bytes; a response longer than Le ends with
+    /// '61xx', as short APDUs cannot carry more; so does one that does not fit
+    /// in `max` bytes (with SW1 SW2).
+    pub fn process(&mut self, iface: Interface, capdu: &[u8], max: usize) -> Response {
+        if max < 2 {
+            return Response::status(crate::apdu::Sw::UNKNOWN); // (no room for the status word)
+        }
+        self.on_interface(iface, |e| apdu::command_t1(e, capdu, max))
+    }
+}
+
 impl ApduCard for Euicc {
     fn response_state(&mut self) -> &mut apdu::State {
         &mut self.responses
@@ -251,8 +343,17 @@ impl ApduCard for Euicc {
         self.command_interface()
     }
 
-    fn process_apdu(&mut self, capdu: &[u8], max: usize) -> Response {
-        self.process_command(capdu, max)
+    fn process_apdu(&mut self, capdu: &[u8], max: usize, fetch: Option<&mut dyn DataFetch>) -> Response {
+        let p = fetch.map(|f| {
+            let p: *mut (dyn DataFetch + '_) = f;
+            // SAFETY: only the lifetime is erased; the guard below takes the pointer
+            // out again before `f`'s borrow ends (see `fetch_data`, `FetchSlot`).
+            unsafe { core::mem::transmute::<_, *mut (dyn DataFetch + 'static)>(p) }
+        });
+        // (without one, a command nested in one that has it does not reach it)
+        let earlier = core::mem::replace(&mut self.fetch.0, p);
+        let guard = RestoreFetch { card: self, earlier };
+        guard.card.process_command(capdu, max)
     }
 }
 

@@ -379,9 +379,12 @@ mod der {
         }
     }
 
-    /// The first TLV of `d` (one-byte tags; definite lengths): (tag, content),
-    /// and the bytes after it.
-    pub(super) fn read(d: &[u8]) -> Option<((u8, &[u8]), &[u8])> {
+    /// A TLV: its tag and content.
+    pub(super) type Tlv<'a> = (u8, &'a [u8]);
+
+    /// The first TLV of `d` (one-byte tags; definite lengths), and the bytes
+    /// after it.
+    pub(super) fn read(d: &[u8]) -> Option<(Tlv<'_>, &[u8])> {
         let (&tag, rest) = d.split_first()?;
         let (&first, rest) = rest.split_first()?;
         let (len, rest) = if first < 0x80 {

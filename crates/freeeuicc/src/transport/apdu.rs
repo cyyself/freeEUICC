@@ -1,8 +1,13 @@
 //! The APDU level of the card's interfaces: what a T=0 reader exposes to
 //! PC/SC tools and LPAs (ISO/IEC 7816-4, ETSI TS 102 221 7.3): a case 4
 //! command's response announced with '61xx' and fetched with GET RESPONSE, a
-//! case 2 command with a wrong Le answered '6Cxx' and re-issued.  Each
-//! interface keeps its pending answers per logical channel ([`State`]).
+//! case 2 command with a wrong Le answered '6Cxx' and re-issued ([`command`],
+//! [`transceive`]); and for a transport of whole APDUs (T=1) an answer longer
+//! than Ne continued by GET RESPONSE ([`command_t1`]).  Each interface keeps
+//! its pending answers per logical channel ([`State`]).
+//!
+//! The functions work on any [`ApduCard`]: the card ([`crate::Euicc`]), or
+//! another card a platform passes APDUs to with its own [`State`].
 
 use alloc::vec::Vec;
 
@@ -14,9 +19,9 @@ use crate::transport::Interface;
 const EUICC_RSP_BUF_SIZE: usize = 16384;
 /// The most a command's response APDU may be: the largest response data and
 /// SW1 SW2.
-pub(crate) const RESPONSE_MAX: usize = EUICC_RSP_BUF_SIZE + 2;
+pub const RESPONSE_MAX: usize = EUICC_RSP_BUF_SIZE + 2;
 /// The most response data a short APDU carries (Le = 0: 256 bytes).
-pub(crate) const LE_MAX: usize = 256;
+pub const LE_MAX: usize = 256;
 /// Answers up to this size (an Le of 256 and SW1 SW2) are kept without heap,
 /// even when it is exhausted.
 const INLINE_MAX: usize = LE_MAX + 2;
@@ -68,9 +73,15 @@ pub struct Header {
 
 impl Header {
     /// The length of a header.
-    pub(crate) const LEN: usize = 5;
+    pub const LEN: usize = 5;
 
-    pub(crate) fn to_bytes(self) -> [u8; Header::LEN] {
+    /// The header of these five bytes.
+    pub fn new(bytes: [u8; Header::LEN]) -> Header {
+        let [cla, ins, p1, p2, p3] = bytes;
+        Header { cla, ins: Ins(ins), p1, p2, p3 }
+    }
+
+    pub fn to_bytes(self) -> [u8; Header::LEN] {
         [self.cla, self.ins.0, self.p1, self.p2, self.p3]
     }
 
@@ -81,6 +92,11 @@ impl Header {
 
     fn channel(&self) -> u8 {
         channel_of(self.cla)
+    }
+
+    /// GET RESPONSE (ISO/IEC 7816-4 11.4.1, TS 102 221 11.1.12): P1 P2 '0000'.
+    pub fn is_get_response(&self) -> bool {
+        self.ins == Ins::GET_RESPONSE && self.p1 == 0 && self.p2 == 0
     }
 
     /// P3 as Le: 0 means 256.
@@ -106,15 +122,43 @@ pub enum CommandData {
     OnDemand,
 }
 
-/// The core as [`transceive`] sees it; implemented by [`crate::Euicc`].
-pub(crate) trait ApduCard {
+/// The command data of a command whose case its header does not tell
+/// ([`CommandData::OnDemand`]), received when the applet it goes to asks for
+/// it: a T=0 transport sends the procedure byte and reads P3 bytes.
+pub trait DataFetch {
+    /// Fill `buf` (P3 bytes) with the command data; false if the terminal did
+    /// not send it.
+    fn fetch(&mut self, buf: &mut [u8]) -> bool;
+}
+
+/// A [`DataFetch`] that tells whether it was used.
+struct Fetched<'a> {
+    inner: &'a mut dyn DataFetch,
+    received: bool,
+}
+
+impl DataFetch for Fetched<'_> {
+    fn fetch(&mut self, buf: &mut [u8]) -> bool {
+        if self.received {
+            return false; // once only
+        }
+        self.received = self.inner.fetch(buf);
+        self.received
+    }
+}
+
+/// A card as [`command`], [`command_t1`] and [`transceive`] see it:
+/// implemented by [`crate::Euicc`], and by a platform's other card (one it
+/// relays APDUs to).
+pub trait ApduCard {
     /// The GET RESPONSE state of the card's interfaces.
     fn response_state(&mut self) -> &mut State;
     /// The interface the current command arrived on.
     fn interface(&self) -> Interface;
     /// One command APDU (short, case 1-4; case 3/4 as header, Lc and data):
-    /// its response APDU, at most `max` bytes with SW1 SW2.
-    fn process_apdu(&mut self, capdu: &[u8], max: usize) -> Response;
+    /// its whole response, at most `max` bytes with SW1 SW2.  `fetch`: the
+    /// data of a command sent as its header only, on demand.
+    fn process_apdu(&mut self, capdu: &[u8], max: usize, fetch: Option<&mut dyn DataFetch>) -> Response;
 }
 
 // ------------------------------------------------------------------ state
@@ -206,6 +250,13 @@ impl Slots {
         self.0.iter_mut().for_each(|w| *w = None);
     }
 
+    /// The answer waiting on `channel` goes (the channel was closed).
+    fn drop_channel(&mut self, channel: u8) {
+        if let Some(i) = self.find(channel) {
+            self.0[i] = None;
+        }
+    }
+
     /// GET RESPONSE of `le` bytes of the answer waiting on `channel`; None if
     /// there is none.
     fn get_response(&mut self, channel: u8, le: usize) -> Option<Response> {
@@ -243,32 +294,34 @@ impl Slots {
 ///
 /// Per logical channel: several answers can wait on one interface, so that
 /// e.g. a STATUS on channel 0 does not destroy a long ISD-R response pending
-/// on channel 1.  The slots are allocated when the card starts; the state is
-/// cheap to move.
+/// on channel 1.  The card allocates the slots of its interfaces when it
+/// starts ([`State::alloc`]); another user's (a relay's, on one interface) are
+/// allocated when an interface is first used.  The state is cheap to move.
 #[derive(Default)]
 pub struct State {
-    interfaces: Vec<Slots>,
+    interfaces: [Option<alloc::boxed::Box<Slots>>; Interface::ALL.len()],
 }
 
 impl State {
-    /// The slots of every interface (allocated once).
-    pub(crate) fn alloc(&mut self) {
-        if self.interfaces.is_empty() {
-            self.interfaces = Interface::ALL.iter().map(|_| Slots::default()).collect();
+    /// The slots of every interface (allocated once; else at the first use of
+    /// an interface).
+    pub fn alloc(&mut self) {
+        for slots in self.interfaces.iter_mut() {
+            slots.get_or_insert_with(Default::default);
         }
     }
 
     /// Drop the pending responses of `iface` (card reset, interface reset).
-    pub(crate) fn clear(&mut self, iface: Interface) {
-        if let Some(slots) = self.interfaces.get_mut(iface.index()) {
+    pub fn clear(&mut self, iface: Interface) {
+        if let Some(slots) = self.interfaces[iface.index()].as_mut() {
             slots.clear();
         }
     }
 
     /// Drop the answer waiting on logical channel `channel` of `iface`: the
     /// channel was closed, or opened again (a later use must not read it).
-    pub(crate) fn clear_channel(&mut self, iface: Interface, channel: u8) {
-        if let Some(slots) = self.interfaces.get_mut(iface.index()) {
+    pub fn clear_channel(&mut self, iface: Interface, channel: u8) {
+        if let Some(slots) = self.interfaces[iface.index()].as_mut() {
             if let Some(i) = slots.find(channel) {
                 slots.0[i] = None;
             }
@@ -276,15 +329,28 @@ impl State {
     }
 
     fn slots(&mut self, iface: Interface) -> &mut Slots {
-        self.alloc();
-        &mut self.interfaces[iface.index()]
+        self.interfaces[iface.index()].get_or_insert_with(Default::default)
+    }
+
+    /// `header` re-issues a case 2 command answered with '6Cxx' on `iface`:
+    /// its P3 is Le.
+    pub fn is_reissue(&self, iface: Interface, header: &Header) -> bool {
+        self.interfaces[iface.index()]
+            .as_ref()
+            .and_then(|slots| slots.find(header.channel()).and_then(|i| slots.0[i].as_ref()))
+            .is_some_and(|w| w.is_reissue_of(header))
     }
 }
 
 /// One command as a T=0 reader passes it: `data` is the command data when P3
-/// is Lc.  The answer's data is that of a case 2 command; empty if only SW1
-/// SW2 is answered.
-fn command<C: ApduCard + ?Sized>(card: &mut C, header: &Header, data: Option<&[u8]>) -> Response {
+/// is Lc (else `fetch` may give it on demand).  The answer's data is that of a
+/// case 2 command; empty if only SW1 SW2 is answered.
+pub fn command<C: ApduCard + ?Sized>(
+    card: &mut C,
+    header: &Header,
+    data: Option<&[u8]>,
+    fetch: Option<&mut dyn DataFetch>,
+) -> Response {
     let channel = header.channel();
     let le = header.le();
     let iface = card.interface();
@@ -295,7 +361,7 @@ fn command<C: ApduCard + ?Sized>(card: &mut C, header: &Header, data: Option<&[u
         // nothing pending it is an ordinary command: an applet selected on the
         // channel gets it (as on the commercial reference card), else the card
         // answers 6985.
-        if header.ins == Ins::GET_RESPONSE {
+        if header.is_get_response() {
             if let Some(answer) = slots.get_response(channel, le) {
                 return answer;
             }
@@ -318,8 +384,14 @@ fn command<C: ApduCard + ?Sized>(card: &mut C, header: &Header, data: Option<&[u
     if let Some(d) = data {
         capdu[Header::LEN..len].copy_from_slice(d);
     }
-    let Response { data: answer, sw } = card.process_apdu(&capdu[..len], RESPONSE_MAX);
-    let has_data = data.is_some();
+    let mut fetched = fetch.map(|inner| Fetched { inner, received: false });
+    let Response { data: answer, sw } =
+        card.process_apdu(&capdu[..len], RESPONSE_MAX, fetched.as_mut().map(|f| f as &mut dyn DataFetch));
+    if let Some(closed) = channel_closed(header, sw) {
+        card.response_state().slots(iface).drop_channel(closed);
+    }
+    // the applet asked for data: case 3/4
+    let has_data = data.is_some() || fetched.is_some_and(|f| f.received);
     let n = answer.len();
     if n == 0 {
         return Response::status(sw);
@@ -361,7 +433,7 @@ fn command<C: ApduCard + ?Sized>(card: &mut C, header: &Header, data: Option<&[u
 /// PC/SC tools and LPAs see a card through a T=0 reader.  The response APDU is
 /// at most `max` bytes ('6F00' if it does not fit); None if `max` has no room
 /// for SW1 SW2.
-pub(crate) fn transceive<C: ApduCard + ?Sized>(card: &mut C, capdu: &[u8], max: usize) -> Option<Response> {
+pub fn transceive<C: ApduCard + ?Sized>(card: &mut C, capdu: &[u8], max: usize) -> Option<Response> {
     if max < 2 {
         return None;
     }
@@ -383,11 +455,95 @@ pub(crate) fn transceive<C: ApduCard + ?Sized>(card: &mut C, capdu: &[u8], max: 
         }
         _ => None,
     };
-    let response = command(card, &header, data);
+    let response = command(card, &header, data, None);
     if response.data.len() + 2 > max {
         return Some(Response::status(Sw::UNKNOWN));
     }
     Some(response)
+}
+
+/// A short command APDU's header (P3: Lc, or Le; 0 for case 1), its data, and
+/// Ne (0: no Le); None if it is no short APDU (case 1 to 4).
+pub fn parse_short(capdu: &[u8]) -> Option<(Header, Option<&[u8]>, usize)> {
+    let (&[cla, ins, p1, p2], body) = capdu.split_first_chunk::<4>()?;
+    let ne = |le: u8| if le == 0 { LE_MAX } else { usize::from(le) };
+    let header = |p3| Header { cla, ins: Ins(ins), p1, p2, p3 };
+    match *body {
+        [] => Some((header(0), None, 0)),
+        [le] => Some((header(le), None, ne(le))),
+        [lc, ref rest @ ..] if lc != 0 => {
+            let (data, tail) = rest.split_at_checked(usize::from(lc))?;
+            match *tail {
+                [] => Some((header(lc), Some(data), 0)),
+                [le] => Some((header(lc), Some(data), ne(le))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The channel a MANAGE CHANNEL that succeeded closed (an interindustry class,
+/// P1 '80', P2 the channel; '9000', or '91xx' with a proactive command).
+fn channel_closed(header: &Header, sw: Sw) -> Option<u8> {
+    const CLOSE: u8 = 0x80;
+    const PROPRIETARY: u8 = 0x80;
+    let done = sw.is_ok() || sw.is_proactive_pending();
+    let close = header.cla & PROPRIETARY == 0 && header.ins == Ins::MANAGE_CHANNEL && header.p1 == CLOSE;
+    (close && done && header.p2 != 0).then_some(header.p2)
+}
+
+/// One command APDU of a transport of whole APDUs (ISO/IEC 7816-3 T=1), as it
+/// came (case 1 to 4, with its Le): its response data with the status word
+/// (ETSI TS 102 221 7.3.2: no '61xx' or '6Cxx' procedure bytes).  An answer
+/// longer than Ne (an ES10 answer of more than 256 bytes) ends with '61xx': Ne
+/// bytes now, the rest by GET RESPONSE, as short APDUs cannot carry more.  A
+/// command without Le (as LPAs send ES10 commands) gets '61xx' alone for an
+/// answer with data, as on T=0.  The card ([`ApduCard::process_apdu`]) takes
+/// the APDU as it is.  The answer is at most `max` bytes with SW1 SW2: data
+/// that does not fit stays for GET RESPONSE ('61xx').
+pub fn command_t1<C: ApduCard + ?Sized>(card: &mut C, capdu: &[u8], max: usize) -> Response {
+    let Some((header, data, ne)) = parse_short(capdu) else {
+        return Response::status(Sw::WRONG_LENGTH);
+    };
+    // what goes now: at most Ne bytes, and what fits `max`
+    let ne = ne.min(max.saturating_sub(2));
+    let channel = header.channel();
+    let iface = card.interface();
+    let slots = card.response_state().slots(iface);
+
+    if data.is_none() && header.is_get_response() {
+        // the rest of an answer longer than Ne; Le may ask for more than is left,
+        // without Le the answer stays and is announced again
+        if let Some(left) = slots.find(channel).and_then(|i| slots.0[i].as_ref()).map(Waiting::remaining) {
+            if ne == 0 {
+                return Response::status(bytes_available(left));
+            }
+            if let Some(answer) = slots.get_response(channel, ne.min(left)) {
+                return answer;
+            }
+        }
+    }
+
+    let Some(slot) = slots.claim(channel) else {
+        logw!("T=1: no response buffer free (answers pending on other channels)");
+        return Response::status(Sw::NOT_ENOUGH_MEMORY);
+    };
+    let Response { data: answer, sw } = card.process_apdu(capdu, RESPONSE_MAX, None);
+    if let Some(closed) = channel_closed(&header, sw) {
+        card.response_state().slots(iface).drop_channel(closed);
+    }
+    let n = answer.len();
+    if n <= ne {
+        return Response { data: answer, sw };
+    }
+    // more than the command takes: Ne bytes now (none without Le), the rest by
+    // GET RESPONSE
+    let first = answer[..ne].to_vec();
+    let mut w = Waiting::new(channel, answer, sw);
+    w.delivered = ne;
+    card.response_state().slots(iface).put(slot, w);
+    Response { data: first, sw: bytes_available(n - ne) }
 }
 
 #[cfg(test)]
@@ -430,7 +586,7 @@ pub(crate) mod tests {
         fn interface(&self) -> Interface {
             self.iface
         }
-        fn process_apdu(&mut self, c: &[u8], max: usize) -> Response {
+        fn process_apdu(&mut self, c: &[u8], max: usize, _fetch: Option<&mut dyn DataFetch>) -> Response {
             assert_eq!(max, RESPONSE_MAX);
             if c.len() >= 2 && c[1] == 0xC0 {
                 // GET RESPONSE with nothing pending reaches the card: the UICC answers
@@ -457,6 +613,36 @@ pub(crate) mod tests {
     /// The response APDU of `capdu`, room for 20000 bytes.
     pub(crate) fn x(card: &mut FakeCard, capdu: &str) -> Vec<u8> {
         transceive(card, &hex::decode(capdu).unwrap(), 20000).unwrap().to_bytes()
+    }
+
+    /// A channel closed: the answer waiting on it goes (a GET RESPONSE there
+    /// reaches the card)
+    #[test]
+    fn closed_channel_answer() {
+        let mut c = FakeCard::new();
+        c.answer("01CA", "EE"); // 300 bytes
+        c.answer("0070", "9000");
+        assert_eq!(&x1(&mut c, "01CA00000A")[10..], [0x61, 0x00]);
+        assert_eq!(x1(&mut c, "0070800100"), [0x90, 0x00]);
+        assert_eq!(x1(&mut c, "01C0000000"), [0x69, 0x85], "nothing waits on it");
+        assert_eq!(&x(&mut c, "01CA000000")[256..], [0x61, 44]);
+        assert_eq!(x(&mut c, "0070800100"), [0x90, 0x00]);
+        assert_eq!(x(&mut c, "01C000002C"), [0x69, 0x85]);
+        // a proprietary INS '70' closes nothing; a close with '91xx' does
+        let mut c = FakeCard::new();
+        c.answer("01CA", "EE");
+        c.answer("8070", "9000");
+        c.answer("0070", "9110");
+        assert_eq!(&x1(&mut c, "01CA00000A")[10..], [0x61, 0x00]);
+        assert_eq!(x1(&mut c, "8070800100"), [0x90, 0x00]);
+        assert_eq!(x1(&mut c, "01C0000000").len(), 258, "still waiting");
+        assert_eq!(&x1(&mut c, "01CA00000A")[10..], [0x61, 0x00]);
+        assert_eq!(x1(&mut c, "0070800100"), [0x91, 0x10]);
+        assert_eq!(x1(&mut c, "01C0000000"), [0x69, 0x85]);
+    }
+
+    fn x1(card: &mut FakeCard, capdu: &str) -> Vec<u8> {
+        command_t1(card, &hex::decode(capdu).unwrap(), 20000).to_bytes()
     }
 
     #[test]
@@ -538,6 +724,31 @@ pub(crate) mod tests {
         let r = x(&mut c, "00CA000010");
         assert_eq!(r.len(), 18);
         assert_eq!(&r[16..], [0x61, 0x00]);
+    }
+
+    /// T=1: an answer longer than Ne continued by GET RESPONSE; without Le only
+    /// '61xx'; a GET RESPONSE without Le announces the rest again; no short APDU: '6700'
+    #[test]
+    fn whole_apdus() {
+        let mut c = FakeCard::new();
+        c.answer("80E2910003", "EE"); // 300 bytes and 9000
+        c.answer("00B0000000", "0102039000");
+        // an answer longer than the room for it stays whole for GET RESPONSE
+        let small = command_t1(&mut c, &hex::decode("00B0000000").unwrap(), 2).to_bytes();
+        assert_eq!(small, [0x61, 3], "no room: all of it for GET RESPONSE");
+        let part = command_t1(&mut c, &hex::decode("00C0000003").unwrap(), 4).to_bytes();
+        assert_eq!(part, [1, 2, 0x61, 1], "room for 2 of the 3 bytes");
+        assert_eq!(command_t1(&mut c, &hex::decode("00C0000001").unwrap(), 3).to_bytes(), [3, 0x90, 0x00]);
+        let t1 = |c: &mut FakeCard, capdu: &str| command_t1(c, &hex::decode(capdu).unwrap(), 20000).to_bytes();
+        let r = t1(&mut c, "80E2910003AABBCC00");
+        assert_eq!((r.len(), &r[r.len() - 2..]), (258, &[0x61, 44][..]), "256 bytes, 44 left");
+        assert_eq!(t1(&mut c, "00C00000"), [0x61, 44], "without Le: announced again");
+        let rest = t1(&mut c, "00C00000FF");
+        assert_eq!((rest.len(), &rest[rest.len() - 2..]), (46, &[0x90, 0x00][..]), "the rest, the final SW");
+        assert_eq!(t1(&mut c, "80E2910003AABBCC"), [0x61, 0x00], "no Le: 61xx alone (300: '6100')");
+        assert_eq!(t1(&mut c, "00B0000000"), [1, 2, 3, 0x90, 0x00], "within Ne: as it is");
+        assert_eq!(t1(&mut c, "00B0"), [0x67, 0x00]);
+        assert_eq!(t1(&mut c, "00B00000000000"), [0x67, 0x00], "an extended Le");
     }
 
     #[test]

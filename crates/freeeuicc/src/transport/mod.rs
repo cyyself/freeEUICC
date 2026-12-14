@@ -7,7 +7,7 @@ pub mod apdu;
 /// An interface of the card.  Each has its own logical channels and its own
 /// GET RESPONSE state, so management hosts can use the card while a terminal
 /// uses it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Interface {
     /// The terminal (a phone, a modem, the reader of a PC/SC LPA): the
@@ -21,10 +21,10 @@ pub enum Interface {
 
 impl Interface {
     /// Every interface, by its index.
-    pub(crate) const ALL: [Interface; 3] = [Interface::Terminal, Interface::HostA, Interface::HostB];
+    pub const ALL: [Interface; 3] = [Interface::Terminal, Interface::HostA, Interface::HostB];
 
     /// The index of the interface's entry in per-interface tables.
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         self as usize
     }
 

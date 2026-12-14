@@ -44,7 +44,7 @@ pub(crate) use rjcvm::AppletId;
 pub(crate) enum AppletId {}
 
 /// at most this many packages (the runtime's limit; storage keys "jcp<n>", tests)
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) const JC_MAX_PKGS: usize = 8;
 /// the largest response a toolkit applet posts
 pub(crate) const TK_BUF: usize = 255;
@@ -192,12 +192,15 @@ pub(crate) struct NotStored;
 #[cfg(javacard)]
 const RESERVED_AID: [[u8; 16]; 2] = [crate::uicc::AID_ISDR, crate::uicc::AID_ECASD];
 
-/// a toolkit applet's menu entry
-pub(crate) struct MenuItem {
-    pub(crate) id: u8,
-    pub(crate) text: Vec<u8>,
-    pub(crate) next_action: u8,
-    pub(crate) help: bool,
+/// An item of a SET UP MENU (a toolkit applet's menu entry, or an
+/// extension's item): its identifier, its text (an alpha identifier, coded),
+/// its next action indicator (0: none), help available.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuItem {
+    pub id: u8,
+    pub text: Vec<u8>,
+    pub next_action: u8,
+    pub help: bool,
 }
 
 /// The toolkit changes a call into the runtime reported (acted on after it).
@@ -664,12 +667,13 @@ impl rjcvm::Host for Euicc {
     fn interface(&self) -> rjcvm::Interface {
         rjcvm::Interface(self.command_interface() as u8)
     }
-    // the command APDUs come whole (the APDU level): no data to receive later
+    // the data of a command sent as its header only, received on demand
+    // (Euicc::transceive_header)
     fn data_fetch_available(&self) -> bool {
-        false
+        self.fetch_available()
     }
-    fn data_fetch(&mut self, _len: usize) -> Option<Vec<u8>> {
-        None
+    fn data_fetch(&mut self, len: usize) -> Option<Vec<u8>> {
+        self.fetch_data(len)
     }
     fn slot(&self) -> Option<rjcvm::SlotId> {
         runtime_slot(self.fs.slot)

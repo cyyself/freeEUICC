@@ -4,35 +4,18 @@
 //! the toolkit applets' menu), and unit tests of the secured packets.
 use super::*;
 use crate::crypto;
-use crate::platform::{plat, storage_get};
 use crate::saip::OTA_CFG_SIZE;
-use crate::uicc::fs::NODE_SIZE;
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
-use std::println;
-use std::sync::MutexGuard;
+
+pub(crate) use crate::vectors::{erase_all as erase_storage, package, rewrite_answers, update_mode};
 
 fn hx(s: &str) -> Vec<u8> {
     hex::decode(s).unwrap_or_else(|e| panic!("hex {s}: {e}"))
 }
-
-fn package(name: &str) -> Vec<u8> {
-    let p = format!("{}/../../testdata/{}.der", env!("CARGO_MANIFEST_DIR"), name);
-    std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
-}
-
-/// the storage keys of a slot (profile record, file system, AKA journal)
-fn slot_keys(slot: i32) -> Vec<String> {
-    let mut v: Vec<String> = ['m', 'F', 'f', 'q'].iter().map(|k| format!("p{slot}{k}")).collect();
-    for g in ['A', 'B'] {
-        for i in 0..256 {
-            v.push(format!("p{slot}{g}{i:02X}"));
-        }
-    }
-    v
-}
+use crate::vectors::DefaultHost;
+use std::sync::MutexGuard;
 
 /// The locks of every storage key group the card touches (RSP, Java Card,
 /// identity), in the order the other tests take them.
@@ -51,15 +34,7 @@ pub(crate) fn locks() -> Locks {
 
 /// empty storage (the keys the card may write)
 pub(crate) fn erase_all() {
-    crate::platform::testing::init();
-    let p = plat();
-    for s in 0..8 {
-        slot_keys(s).iter().for_each(|k| _ = p.storage_erase(k));
-    }
-    for k in ["st", "nt", "jcs", "idn", "selftest"] {
-        p.storage_erase(k).unwrap();
-    }
-    (0..crate::javacard::JC_MAX_PKGS).for_each(|i| _ = p.storage_erase(&format!("jcp{i}")));
+    erase_storage(&[]);
 }
 
 /// `euicc_init` on the stored state
@@ -67,51 +42,9 @@ pub(crate) fn boot() -> Box<Euicc> {
     Box::new(Euicc::new(crate::Config::default()))
 }
 
-/// the vectors' "hash": each node (44 bytes) and its content
-fn fs_hash(e: &Euicc) -> String {
-    let mut d = Vec::new();
-    for (i, x) in e.fs.nodes.iter().enumerate() {
-        let b: [u8; NODE_SIZE] = x.encode();
-        d.extend_from_slice(&b);
-        d.extend_from_slice(e.fs.content(NodeId::from_index(i)));
-    }
-    hex::encode(crypto::sha256(&d))
-}
-
-fn stored_str(v: Option<&[u8]>) -> String {
-    match v {
-        None => String::from("-"),
-        Some(v) if v.len() > 64 => format!("#{}:{}", v.len(), hex::encode(crypto::sha256(v))),
-        Some(v) => hex::encode_upper(v),
-    }
-}
-
 /// a vector file: testdata/<dir>/<name>.txt
 pub(crate) fn vector_path(dir: &str, name: &str) -> String {
     format!("{}/testdata/{}/{}.txt", env!("CARGO_MANIFEST_DIR"), dir, name)
-}
-
-/// FREEEUICC_UPDATE_VECTORS set: a vector runner writes the answers that
-/// differ into the vector file instead of failing (to adapt vectors recorded
-/// with another card to a change of this one; review the diff).
-pub(crate) fn update_mode() -> bool {
-    std::env::var_os("FREEEUICC_UPDATE_VECTORS").is_some()
-}
-
-/// Write `changes` (line number from 1, new answer) into the vector file.
-pub(crate) fn rewrite_answers(path: &str, changes: &[(usize, String)]) {
-    if changes.is_empty() {
-        return;
-    }
-    let text = std::fs::read_to_string(path).unwrap();
-    let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    for (ln, answer) in changes {
-        let line = &mut lines[ln - 1];
-        let (cmd, _) = line.split_once(" => ").unwrap();
-        *line = format!("{cmd} => {answer}");
-    }
-    std::fs::write(path, lines.join("\n") + "\n").unwrap();
-    println!("{path}: {} answers updated", changes.len());
 }
 
 /// Replay testdata/<dir>/<name>.txt; returns the number of answers compared.
@@ -121,121 +54,8 @@ pub(crate) fn run(dir: &str, name: &str) -> usize {
 
 /// [`run`] up to line `last`, then `after` on the card (before the storage is erased).
 pub(crate) fn run_with(dir: &str, name: &str, last: usize, after: impl FnOnce(&mut Euicc)) -> usize {
-    let _c = crate::CCompat::on(); // replays the C core's vectors
     let _l = locks();
-    erase_all();
-    let path = vector_path(dir, name);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let mut e: Box<Euicc> = boot();
-    let mut rmax = 300usize;
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut compared = 0usize;
-    let mut changes: Vec<(usize, String)> = Vec::new();
-    for (ln, line) in text.lines().enumerate() {
-        let ln = ln + 1;
-        if ln > last {
-            break;
-        }
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (mut cmd, want) = match line.split_once(" => ") {
-            Some((c, w)) => (c, Some(w)),
-            None => (line, None),
-        };
-        let mut tag: Option<&str> = None;
-        if let Some(rest) = cmd.strip_prefix('[') {
-            let (t, c) = rest.split_once("] ").unwrap();
-            tag = Some(t);
-            cmd = c;
-        }
-        let w: Vec<&str> = cmd.split(' ').collect();
-        let got: String = match w[0] {
-            // the menu and the dummy profile of the C core's build: neither is in this card
-            "config" => continue,
-            "W" => {
-                if w[2] == "-" {
-                    plat().storage_erase(w[1]).unwrap();
-                } else {
-                    plat().storage_write(w[1], &hx(w[2])).unwrap();
-                }
-                continue;
-            }
-            "FS" => {
-                let im = crate::saip::build_fs(&package(w[2]), None).unwrap_or_else(|er| panic!("{name}:{ln}: {er}"));
-                im.store(crate::rsp::profiles::SlotId::new(w[1].parse().unwrap()).unwrap()).unwrap();
-                continue;
-            }
-            "erase" => {
-                erase_all();
-                e = boot();
-                continue;
-            }
-            "init" | "restart" => {
-                e = boot();
-                continue;
-            }
-            "reset" => {
-                e.card_reset();
-                continue;
-            }
-            "prefresh" => {
-                e.request_refresh();
-                continue;
-            }
-            "flush" => {
-                e.flush();
-                continue;
-            }
-            "rmax" => {
-                rmax = w[1].parse().unwrap();
-                continue;
-            }
-            "KS" => {
-                for k in slot_keys(w[1].parse().unwrap()) {
-                    if !seen.contains(&k) {
-                        assert!(storage_get(&k).is_none(), "{name}:{ln}: {k} stored, absent in C");
-                    }
-                }
-                seen.clear();
-                continue;
-            }
-            "K" => {
-                seen.insert(String::from(w[1]));
-                stored_str(storage_get(w[1]).as_deref())
-            }
-            "hash" => fs_hash(&e),
-            _ => {
-                let r = if rmax < 2 { Vec::new() } else { e.process_command(&hx(cmd), rmax).to_bytes() };
-                hex::encode_upper(&r)
-            }
-        };
-        let want = want.unwrap_or_else(|| panic!("{name}:{ln}: no answer for {line}"));
-        if update_mode() && got != want && !tag.is_some_and(|t| t.starts_with("rnd ")) {
-            changes.push((ln, got));
-            compared += 1;
-            continue;
-        }
-        match tag {
-            Some(t) if t.starts_with("rnd ") => {
-                // the first n bytes of an APDU response, its status word
-                let n: usize = t[4..].parse().unwrap();
-                let (g, w) = (got.as_bytes(), want.as_bytes());
-                let (pre, suf) = (2 * n, 4);
-                assert!(
-                    g.len() == w.len() && g[g.len() - suf..] == w[w.len() - suf..] && g[..pre] == w[..pre],
-                    "{name}:{ln}: {line}\n got {got}"
-                );
-            }
-            _ => assert_eq!(got, want, "{name}:{ln}: {line}"),
-        }
-        compared += 1;
-    }
-    println!("{dir}/{name}: {compared} answers compared");
-    rewrite_answers(&path, &changes);
-    after(&mut e);
-    erase_all();
-    compared
+    crate::vectors::run_with(&vector_path(dir, name), &mut DefaultHost, last, after)
 }
 
 #[test]

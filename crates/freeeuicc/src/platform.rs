@@ -99,19 +99,19 @@ fn registered() -> Option<&'static dyn Platform> {
 }
 
 /// The platform.  Panics if [`set_platform`] was not called (a start-up bug).
-pub(crate) fn plat() -> &'static dyn Platform {
+pub fn plat() -> &'static dyn Platform {
     registered().expect("euicc: set_platform() not called")
 }
 
 /// Log through the platform (nothing before it is registered).
-pub(crate) fn log(level: Level, args: fmt::Arguments<'_>) {
+pub fn log(level: Level, args: fmt::Arguments<'_>) {
     if let Some(p) = registered() {
         p.log(level, args)
     }
 }
 
 /// The whole value stored under `key`.
-pub(crate) fn storage_get(key: &str) -> Option<Vec<u8>> {
+pub fn storage_get(key: &str) -> Option<Vec<u8>> {
     let p = plat();
     let mut small = [0u8; 64];
     let n = p.storage_read(key, &mut small)?;
@@ -156,9 +156,10 @@ impl fmt::Display for Hex<'_> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testing {
-    //! An in-memory platform for unit tests.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    //! An in-memory platform for unit tests (also the tests of a crate built
+    //! on this one: the feature "testing").
     use super::*;
     use alloc::collections::BTreeMap;
 
@@ -181,7 +182,7 @@ pub(crate) mod testing {
     }
 
     /// A key whose storage writes and erases fail for this thread while it lives.
-    pub(crate) struct FailingKey;
+    pub struct FailingKey;
 
     impl Drop for FailingKey {
         fn drop(&mut self) {
@@ -190,7 +191,7 @@ pub(crate) mod testing {
     }
 
     /// [`Platform::storage_write`] and [`Platform::storage_erase`] of `key` fail.
-    pub(crate) fn fail_storage_key(key: &str) -> FailingKey {
+    pub fn fail_storage_key(key: &str) -> FailingKey {
         FAILING_KEY.with(|k| *k.borrow_mut() = Some(key.to_string()));
         FailingKey
     }
@@ -202,7 +203,7 @@ pub(crate) mod testing {
 
     /// A failure of the test platform for this thread while the guard lives
     /// (tests run in parallel: thread local).
-    pub(crate) struct Failing {
+    pub struct Failing {
         flag: &'static std::thread::LocalKey<core::cell::Cell<bool>>,
         before: bool,
     }
@@ -219,12 +220,12 @@ pub(crate) mod testing {
     }
 
     /// [`Platform::random`] fails.
-    pub(crate) fn fail_random() -> Failing {
+    pub fn fail_random() -> Failing {
         failing(&RANDOM_FAILS)
     }
 
     /// [`Platform::storage_write`] and [`Platform::storage_erase`] fail.
-    pub(crate) fn fail_storage() -> Failing {
+    pub fn fail_storage() -> Failing {
         failing(&STORAGE_FAILS)
     }
 
@@ -268,14 +269,14 @@ pub(crate) mod testing {
     }
 
     /// The test clock (milliseconds); tests run in parallel, so only move it forward.
-    pub(crate) static NOW: AtomicU32 = AtomicU32::new(0);
+    pub static NOW: AtomicU32 = AtomicU32::new(0);
 
-    pub(crate) fn advance(ms: u32) {
+    pub fn advance(ms: u32) {
         NOW.fetch_add(ms, Ordering::Relaxed);
     }
 
     /// Register the in-memory platform (tests share the process: storage is shared).
-    pub(crate) fn init() {
+    pub fn init() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let p = MemPlatform { store: Mutex::new(BTreeMap::new()), seed: Mutex::new(1) };
