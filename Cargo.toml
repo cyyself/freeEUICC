@@ -1,7 +1,7 @@
 # freeEUICC: a standard eUICC (GSMA SGP.22, ETSI TS 102 221) in software.
 [workspace]
 resolver = "2"
-members = ["crates/freeeuicc", "crates/rjcvm"]
+members = ["crates/freeeuicc", "crates/freeeuicc-host", "crates/rjcvm"]
 exclude = ["rjcvm"]
 
 [workspace.package]

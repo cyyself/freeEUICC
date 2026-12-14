@@ -1,0 +1,26 @@
+[package]
+name = "freeeuicc-host"
+description = "freeEUICC on a computer: its state in a directory, an eUICC identity of its own under the SGP.26 test EUM, and the card in a PC/SC virtual reader (vsmartcard vpcd), on a command line, or behind an esp32-euicc board's relay"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+name = "freeeuicc_host"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "freeeuicc"
+path = "src/main.rs"
+
+[dependencies]
+freeeuicc = { path = "../freeeuicc", features = ["std"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa"] }
+bp256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "sha256"] }
+ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "der", "digest"] }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+getrandom = "0.3"
+base64ct = "1.8"
+libc = "0.2"
