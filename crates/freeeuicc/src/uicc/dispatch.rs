@@ -370,7 +370,7 @@ impl Euicc {
     /// [`card_level`] while an applet is selected on the channel: '80 10'
     /// without data (no TERMINAL PROFILE) and FETCH without a proactive
     /// command pending go to the applet, as on the commercial reference card
-    /// (esp32-euicc's docs/javacard-diff.md #9).
+    /// (docs/javacard-diff.md #9).
     fn card_level_with_applet(&self, cla: Cla, ins: Ins, has_data: bool) -> bool {
         let to_applet = match ins {
             Ins::TERMINAL_PROFILE => !has_data,

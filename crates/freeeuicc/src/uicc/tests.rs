@@ -272,7 +272,7 @@ fn run(name: &str) {
             }
             _ => {
                 // answers that intentionally follow the commercial reference card
-                // instead of the C core (esp32-euicc's docs/javacard-diff.md)
+                // instead of the C core (docs/javacard-diff.md)
                 let want = match (name, ln) {
                     ("applet", 33) => "6D00".into(), // #9: FETCH, nothing pending, goes to the applet
                     _ => alloc::string::String::from(want),

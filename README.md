@@ -44,6 +44,9 @@ own, a random EID under the SGP.26 test EUM with keys generated on the card
 chains to the SGP.26 test CI: it works with SGP.26 test SM-DP+s only, never
 with an operator's.
 
+The details, what it does not implement and the specifications:
+[docs/features.md](docs/features.md).
+
 ## Crates
 
 | Crate | What |
@@ -142,6 +145,15 @@ card.tick(); // now and then: writes the file system's changes
 (through the wrapper above) up to its tests of that firmware's own toolkit
 menu: profile downloads and their error cases, notifications, the USIM and
 ISIM, OTA, Device Change and Java Card applets.
+
+## Documentation
+
+| File | What |
+|---|---|
+| [features.md](docs/features.md) | everything the card implements, what it does not, security notes, specifications |
+| [javacard.md](docs/javacard.md) | the Java Card runtime in the card: applets in profiles, RAM over OTA, the tests |
+| [javacard-diff.md](docs/javacard-diff.md) | the runtime against a commercial SGP.26 test eUICC |
+| [development.md](docs/development.md) | code layout and conventions, regenerating the generated sources |
 
 ## Origin
 
