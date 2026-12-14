@@ -1,0 +1,14 @@
+# freeEUICC: a standard eUICC (GSMA SGP.22, ETSI TS 102 221) in software.
+[workspace]
+resolver = "2"
+members = ["crates/freeeuicc", "crates/rjcvm"]
+exclude = ["rjcvm"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+debug = true
