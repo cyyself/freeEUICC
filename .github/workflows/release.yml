@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - '*'
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-slim
+            target: x86_64-unknown-linux-gnu
+            executable_suffix: ''
+            archive_suffix: tar.gz
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            executable_suffix: ''
+            archive_suffix: tar.gz
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            executable_suffix: .exe
+            archive_suffix: zip
+
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build freeeuicc-host binary
+        run: cargo build --locked --release --package freeeuicc-host --bin freeeuicc --target ${{ matrix.target }}
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/freeeuicc${{ matrix.executable_suffix }}" \
+            "dist/freeeuicc${{ matrix.executable_suffix }}"
+
+      - name: Package binary (Unix)
+        if: runner.os != 'Windows'
+        run: tar -C dist -czf "dist/freeeuicc-${{ matrix.target }}.${{ matrix.archive_suffix }}" "freeeuicc"
+
+      - name: Package binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath dist/freeeuicc.exe -DestinationPath dist/freeeuicc-${{ matrix.target }}.${{ matrix.archive_suffix }}
+
+      - name: Upload packaged binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: freeeuicc-${{ matrix.target }}
+          path: dist/freeeuicc-${{ matrix.target }}.${{ matrix.archive_suffix }}
+          archive: false
+          if-no-files-found: error
+
+  macos-universal:
+    name: Build macOS universal binary
+    runs-on: macos-26-intel
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Build and package universal binary
+        run: bash .github/scripts/build-darwin.sh
+
+      - name: Upload universal binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: freeeuicc-universal-apple-darwin
+          path: dist/freeeuicc-universal-apple-darwin.zip
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [ build, macos-universal ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged binaries
+        uses: actions/download-artifact@v7
+        with:
+          pattern: freeeuicc-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release and upload binaries
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: freeEUICC ${{ github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
+          fail_on_unmatched_files: true
