@@ -70,7 +70,7 @@ jobs:
         with:
           name: freeeuicc-${{ matrix.target }}
           path: dist/freeeuicc-${{ matrix.target }}.${{ matrix.archive_suffix }}
-          archive: false
+          compression-level: 0
           if-no-files-found: error
 
   macos-universal:
@@ -95,7 +95,7 @@ jobs:
         with:
           name: freeeuicc-universal-apple-darwin
           path: dist/freeeuicc-universal-apple-darwin.zip
-          archive: false
+          compression-level: 0
           if-no-files-found: error
 
   release:
