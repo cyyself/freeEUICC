@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64ct::Encoding as _;
 use ecdsa::signature::hazmat::PrehashSigner;
 use freeeuicc::identity::{CertKind, IdentityError, ProvisioningField};
+use freeeuicc::platform::plat;
 use freeeuicc::{Curve, Euicc};
 use sha1::Digest as _;
 
@@ -108,7 +109,7 @@ fn random_eid(ein: &str) -> Result<String, IssueError> {
     let mut digits = String::from(ein);
     while digits.len() < 30 {
         let mut b = [0u8; 1];
-        getrandom::fill(&mut b).map_err(|_| IssueError::Random)?;
+        plat().random(&mut b).map_err(|_| IssueError::Random)?;
         if b[0] < 250 {
             digits.push(char::from(b'0' + b[0] % 10)); // (250: no bias)
         }
@@ -134,7 +135,7 @@ pub fn eid_valid(eid: &str) -> bool {
 fn euicc_certificate(pki: &Pki, public: &[u8; 65], eid: &str) -> Result<Vec<u8>, IssueError> {
     let eum = EumCert::parse(pki.eum).ok_or(IssueError::Pki("the EUM certificate does not parse"))?;
     let mut serial = [0u8; 16];
-    getrandom::fill(&mut serial).map_err(|_| IssueError::Random)?;
+    plat().random(&mut serial).map_err(|_| IssueError::Random)?;
     serial[0] = (serial[0] & 0x7F) | 0x01; // positive, its first byte not 0
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let not_before = der::time(now.saturating_sub(86_400)); // a day back: clocks differ
@@ -406,9 +407,40 @@ mod der {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freeeuicc::platform::{Platform, RandomError, StorageError};
+
+    struct TestPlatform;
+
+    impl Platform for TestPlatform {
+        fn random(&self, buf: &mut [u8]) -> Result<(), RandomError> {
+            buf.fill(0);
+            Ok(())
+        }
+
+        fn storage_read(&self, _: &str, _: &mut [u8]) -> Option<usize> {
+            None
+        }
+
+        fn storage_write(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn storage_erase(&self, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn millis(&self) -> u32 {
+            0
+        }
+
+        fn log(&self, _: freeeuicc::platform::Level, _: fmt::Arguments<'_>) {}
+    }
+
+    static TEST_PLATFORM: TestPlatform = TestPlatform;
 
     #[test]
     fn eids() {
+        freeeuicc::platform::set_platform(&TEST_PLATFORM);
         assert!(eid_valid("89049032123451234512345678901235")); // the SGP.26 test eUICC's
         assert_eq!(eid_complete("890490321234512345123456789012"), "89049032123451234512345678901235");
         let eid = random_eid(SGP26_EIN).unwrap();
