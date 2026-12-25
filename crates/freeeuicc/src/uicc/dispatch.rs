@@ -226,7 +226,8 @@ impl Euicc {
         let app_before = addressed.map(|c| self.uicc.channel(c).app);
         let ext_generation = self.ext_generation;
         let answer = self.dispatch(&cmd, omax);
-        if let (Some(c), Some(App::Extension(n)), true) = (addressed, app_before, ext_generation == self.ext_generation) {
+        if let (Some(c), Some(App::Extension(n)), true) = (addressed, app_before, ext_generation == self.ext_generation)
+        {
             // the extension's application is no longer the channel's (another one
             // selected, terminated); a channel closed is told by channel_closed,
             // another of the extension's applications by its selection (select_native)
@@ -280,7 +281,9 @@ impl Euicc {
         }
         // an application of the extension's: it may know its commands (not the
         // card's own, nor a SIM class one: the card answers those)
-        if let (Some(n), Some(ext), false) = (self.extension_channel(cla), self.ext.as_deref(), card_answers_for_extension(ins)) {
+        if let (Some(n), Some(ext), false) =
+            (self.extension_channel(cla), self.ext.as_deref(), card_answers_for_extension(ins))
+        {
             let lc = |yes: bool| if yes { CommandData::Lc } else { CommandData::None };
             if let Some(has_data) = ext.application_command_has_data(n, header.to_bytes()) {
                 return lc(has_data && header.p3 != 0);

@@ -53,6 +53,8 @@ pub(crate) struct Store {
     pub(crate) crash: i64,
     /// the erase of this key fails
     pub(crate) fail_erase: Option<String>,
+    /// a storage capacity request fails
+    pub(crate) fail_request: bool,
 }
 
 impl Store {
@@ -121,6 +123,16 @@ impl Platform for TestPlat {
             s.data.remove(key);
         }
         Ok(())
+    }
+    fn storage_request(&self, _size: usize) -> Result<(), StorageError> {
+        if self.st().fail_request {
+            Err(StorageError)
+        } else {
+            Ok(())
+        }
+    }
+    fn storage_free_nvram(&self) -> Result<u32, StorageError> {
+        Ok(u32::MAX)
     }
     fn millis(&self) -> u32 {
         0

@@ -107,9 +107,8 @@ mod card_resource {
     use crate::tlv::Tag;
     /// the number of installed applications
     pub(super) const INSTALLED_APPLICATIONS: Tag = Tag(0x81);
-    /// free non-volatile memory: this much for each free profile slot
+    /// free non-volatile memory
     pub(super) const FREE_NON_VOLATILE_MEMORY: Tag = Tag(0x82);
-    pub(super) const NON_VOLATILE_PER_SLOT: u32 = 64 * 1024;
     /// free volatile memory
     pub(super) const FREE_VOLATILE_MEMORY: Tag = Tag(0x83);
     pub(super) const VOLATILE: u32 = 32 * 1024;
@@ -485,17 +484,17 @@ impl Euicc {
     /// EUICCInfo2 (BF22): the answer of GetEUICCInfo, and part of euiccSigned1.
     fn put_euicc_info2(&self, b: &mut TlvBuilder) {
         let installed = self.profiles.used_count();
+        let legacy = crate::c_compat();
+        let max_profiles = if legacy { 8 } else { EUICC_MAX_PROFILES };
         let m = b.open(Function::GetEuiccInfo2.tag());
         b.put(info::PROFILE_VERSION, &SAIP_VERSION);
         b.put(info::SVN, &SVN);
         b.put(info::FIRMWARE_VERSION, &FIRMWARE_VERSION);
-        let free_slots = EUICC_MAX_PROFILES.saturating_sub(installed) as u32;
+        let free_slots = max_profiles.saturating_sub(installed) as u32;
         let r = b.open(info::EXT_CARD_RESOURCE);
         b.put(card_resource::INSTALLED_APPLICATIONS, &[u8::try_from(installed).unwrap_or(u8::MAX)]);
-        b.put(
-            card_resource::FREE_NON_VOLATILE_MEMORY,
-            &(free_slots * card_resource::NON_VOLATILE_PER_SLOT).to_be_bytes(),
-        );
+        let free_nvram = if legacy { free_slots * (64 * 1024) } else { plat().storage_free_nvram().unwrap_or(0) };
+        b.put(card_resource::FREE_NON_VOLATILE_MEMORY, &free_nvram.to_be_bytes());
         b.put(card_resource::FREE_VOLATILE_MEMORY, &card_resource::VOLATILE.to_be_bytes());
         b.close(r);
         // without the Java Card runtime: no applets, so neither their APIs nor TS 102 241
@@ -518,7 +517,7 @@ impl Euicc {
         ]
         .iter()
         .fold(0, |mask, bit| mask | 1 << bit);
-        if installed < EUICC_MAX_PROFILES {
+        if installed < max_profiles {
             capabilities |= 1 << rsp_capability::ADDITIONAL_PROFILE;
         }
         b.put_bits(info::RSP_CAPABILITY, capabilities, rsp_capability::BITS);
@@ -642,6 +641,17 @@ pub(crate) mod tests {
             plat().storage_erase(&k).unwrap();
         }
         boot()
+    }
+
+    #[test]
+    fn euicc_info2_reports_platform_free_nvram() {
+        let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let e = fresh();
+        let mut b = TlvBuilder::new(1024);
+        e.put_euicc_info2(&mut b);
+        let response = Tlv::parse(b.as_bytes()).unwrap();
+        let resource = response.find(info::EXT_CARD_RESOURCE).unwrap();
+        assert_eq!(resource.find(card_resource::FREE_NON_VOLATILE_MEMORY).unwrap().val, &u32::MAX.to_be_bytes());
     }
 
     /// euicc_init on the stored state: identity, session, profiles, notifications,

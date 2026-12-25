@@ -27,8 +27,8 @@ use crate::transport::Interface;
 use crate::uicc::fs;
 use crate::{loge, logi, Euicc};
 
-/// Profile slots of the card
-pub const EUICC_MAX_PROFILES: usize = 8;
+/// Profile slots addressable by the ISD-P AID's slot octet (0x10..=0xFF).
+pub const EUICC_MAX_PROFILES: usize = 240;
 /// Largest raw StoreMetadataRequest kept with a profile
 pub(crate) const EUICC_MD_MAX: usize = 1400;
 
@@ -178,7 +178,14 @@ pub(crate) enum SlotRecord {
 pub(crate) fn profile_key(slot: SlotId, record: SlotRecord) -> String {
     let mut k = String::with_capacity(3);
     k.push('p');
-    k.push(char::from(b'0' + slot.0));
+    let n = slot.0;
+    if n >= 100 {
+        k.push(char::from(b'0' + n / 100));
+    }
+    if n >= 10 {
+        k.push(char::from(b'0' + n / 10 % 10));
+    }
+    k.push(char::from(b'0' + n % 10));
     k.push(char::from(record as u8));
     k
 }
@@ -646,17 +653,24 @@ impl CardState {
 }
 
 /// The profile slots and the persistent card state.
-#[derive(Default)]
 pub(crate) struct ProfileTable {
     slots: [Profile; EUICC_MAX_PROFILES],
     state: CardState,
+}
+
+impl Default for ProfileTable {
+    fn default() -> Self {
+        ProfileTable { slots: core::array::from_fn(|_| Profile::default()), state: CardState::default() }
+    }
 }
 
 impl ProfileTable {
     /// The card state and the installed profiles from storage; an empty card
     /// gets the initial state with `default_dp` as its default SM-DP+ address.
     pub(crate) fn load(&mut self, default_dp: &str) {
-        self.slots = Default::default();
+        for p in &mut self.slots {
+            *p = Profile::default();
+        }
         match storage_get(STATE_KEY).as_deref().and_then(CardState::decode) {
             Some(s) => self.state = s,
             None => {
@@ -743,7 +757,8 @@ impl ProfileTable {
 
     /// A free slot.
     pub(crate) fn free_slot(&self) -> Option<SlotId> {
-        SlotId::all().find(|&s| !self.get(s).is_used())
+        let slots = if crate::c_compat() { 8 } else { EUICC_MAX_PROFILES };
+        SlotId::all().take(slots).find(|&s| !self.get(s).is_used())
     }
 
     /// The installed profile of a ProfileIdentifier (an ISD-P AID or an ICCID).
@@ -1308,6 +1323,43 @@ mod tests {
     use crate::tlv::Tag;
     use alloc::boxed::Box;
 
+    #[test]
+    fn profile_slot_range() {
+        assert_eq!(EUICC_MAX_PROFILES, 240);
+        assert_eq!(SlotId::new(239).unwrap().index(), 239);
+        assert!(SlotId::new(240).is_none());
+        assert_eq!(profile_key(SlotId::new(239).unwrap(), SlotRecord::Metadata), "p239m");
+    }
+
+    #[test]
+    fn profile_list_response_fits_all_profile_slots() {
+        let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut e = fresh();
+        let mut metadata = TlvBuilder::new(EUICC_MD_MAX);
+        let outer = metadata.open(Tag(0xBF25));
+        for field in [tag::SERVICE_PROVIDER_NAME, tag::PROFILE_NAME, tag::NOTIFICATION_CONFIGURATION_INFO] {
+            metadata.put(field, &[b'x'; 64]);
+        }
+        metadata.put(tag::ICON_TYPE, &[0]);
+        metadata.put(tag::ICON, &[b'i'; 800]);
+        metadata.close(outer);
+        let metadata = metadata.finish().unwrap();
+        for i in 0..EUICC_MAX_PROFILES {
+            let mut iccid = [0; ICCID_LEN];
+            iccid[..2].copy_from_slice(&(i as u16).to_be_bytes());
+            e.profiles.insert_for_test(SlotId::new(i).unwrap(), iccid, metadata.clone(), None);
+            e.profiles.slots[i].set_nickname_for_test(64, &[b'n'; 64]);
+        }
+
+        let request = Tlv::parse(&[0xBF, 0x2D, 0x03, 0x5C, 0x01, 0x94]).unwrap();
+        let response = e.get_profiles_info(&request, crate::transport::apdu::RESPONSE_MAX - 2).unwrap();
+        assert!(response.len() > 64 * 1024);
+        let profile_list = Tlv::parse(&response).unwrap().find(TAG_PROFILE_INFO_LIST_OK).unwrap();
+        let profile_infos = profile_list.children().collect::<Vec<_>>();
+        assert_eq!(profile_infos.len(), EUICC_MAX_PROFILES);
+        assert!(profile_infos.iter().all(|info| info.find(tag::ICON).is_some_and(|icon| icon.val.len() == 800)));
+    }
+
     /// the first stored value of key in the C core's session vectors
     fn c_stored(key: &str) -> Vec<u8> {
         let path = std::format!("{}/testdata/rsp/rsp_NIST.txt", env!("CARGO_MANIFEST_DIR"));
@@ -1428,7 +1480,7 @@ mod tests {
         assert_eq!(profile_key(SlotId(3), SlotRecord::Metadata), "p3m");
         assert_eq!(profile_key(SlotId(0), SlotRecord::AkaJournal), "p0q");
         assert_eq!(SlotId::try_from(7).map(SlotId::index), Ok(7));
-        assert_eq!(SlotId::try_from(8), Err(InvalidSlot));
+        assert_eq!(SlotId::try_from(EUICC_MAX_PROFILES as u8), Err(InvalidSlot));
         assert_eq!(SlotId::try_from(0xFF), Err(InvalidSlot));
         let tl = [0x5C, 0x05, 0x5A, 0x9F, 0x70, 0xBF, 0x20];
         let t = Tlv::parse(&tl).unwrap();

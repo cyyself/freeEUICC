@@ -33,7 +33,7 @@ use freeeuicc::{Config, Euicc};
 use platform::HostPlatform;
 
 /// The room for a response APDU: the core's largest response and SW1 SW2.
-const RESPONSE_MAX: usize = 0x10000 + 2;
+const RESPONSE_MAX: usize = freeeuicc::transport::apdu::RESPONSE_MAX;
 /// The file that describes a state directory's card ([`CardInfo`]): upper
 /// case, so no storage key's file (see [`platform`]) is named so.
 const CARD_FILE: &str = "CARD";
