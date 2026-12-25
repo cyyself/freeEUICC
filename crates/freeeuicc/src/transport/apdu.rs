@@ -16,7 +16,7 @@ use crate::logw;
 use crate::transport::Interface;
 
 /// Largest response data of the core (ES10 profile lists for 240 profiles).
-const EUICC_RSP_BUF_SIZE: usize = 64 * 1024;
+const EUICC_RSP_BUF_SIZE: usize = 512 * 1024;
 /// The most a command's response APDU may be: the largest response data and
 /// SW1 SW2.
 pub const RESPONSE_MAX: usize = EUICC_RSP_BUF_SIZE + 2;

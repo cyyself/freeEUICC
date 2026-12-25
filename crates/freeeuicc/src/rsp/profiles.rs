@@ -1335,21 +1335,29 @@ mod tests {
     fn profile_list_response_fits_all_profile_slots() {
         let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut e = fresh();
-        let mut metadata = TlvBuilder::new(160);
+        let mut metadata = TlvBuilder::new(EUICC_MD_MAX);
         let outer = metadata.open(Tag(0xBF25));
-        metadata.put(tag::PROFILE_NAME, &[b'x'; 64]);
+        for field in [tag::SERVICE_PROVIDER_NAME, tag::PROFILE_NAME, tag::NOTIFICATION_CONFIGURATION_INFO] {
+            metadata.put(field, &[b'x'; 64]);
+        }
+        metadata.put(tag::ICON_TYPE, &[0]);
+        metadata.put(tag::ICON, &[b'i'; 800]);
         metadata.close(outer);
         let metadata = metadata.finish().unwrap();
         for i in 0..EUICC_MAX_PROFILES {
             let mut iccid = [0; ICCID_LEN];
             iccid[..2].copy_from_slice(&(i as u16).to_be_bytes());
             e.profiles.insert_for_test(SlotId::new(i).unwrap(), iccid, metadata.clone(), None);
+            e.profiles.slots[i].set_nickname_for_test(64, &[b'n'; 64]);
         }
 
-        let request = Tlv::parse(&[0xBF, 0x2D, 0]).unwrap();
+        let request = Tlv::parse(&[0xBF, 0x2D, 0x03, 0x5C, 0x01, 0x94]).unwrap();
         let response = e.get_profiles_info(&request, crate::transport::apdu::RESPONSE_MAX - 2).unwrap();
+        assert!(response.len() > 64 * 1024);
         let profile_list = Tlv::parse(&response).unwrap().find(TAG_PROFILE_INFO_LIST_OK).unwrap();
-        assert_eq!(profile_list.children().count(), EUICC_MAX_PROFILES);
+        let profile_infos = profile_list.children().collect::<Vec<_>>();
+        assert_eq!(profile_infos.len(), EUICC_MAX_PROFILES);
+        assert!(profile_infos.iter().all(|info| info.find(tag::ICON).is_some_and(|icon| icon.val.len() == 800)));
     }
 
     /// the first stored value of key in the C core's session vectors
