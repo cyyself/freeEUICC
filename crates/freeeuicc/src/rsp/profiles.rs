@@ -1331,6 +1331,27 @@ mod tests {
         assert_eq!(profile_key(SlotId::new(239).unwrap(), SlotRecord::Metadata), "p239m");
     }
 
+    #[test]
+    fn profile_list_response_fits_all_profile_slots() {
+        let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut e = fresh();
+        let mut metadata = TlvBuilder::new(160);
+        let outer = metadata.open(Tag(0xBF25));
+        metadata.put(tag::PROFILE_NAME, &[b'x'; 64]);
+        metadata.close(outer);
+        let metadata = metadata.finish().unwrap();
+        for i in 0..EUICC_MAX_PROFILES {
+            let mut iccid = [0; ICCID_LEN];
+            iccid[..2].copy_from_slice(&(i as u16).to_be_bytes());
+            e.profiles.insert_for_test(SlotId::new(i).unwrap(), iccid, metadata.clone(), None);
+        }
+
+        let request = Tlv::parse(&[0xBF, 0x2D, 0]).unwrap();
+        let response = e.get_profiles_info(&request, crate::transport::apdu::RESPONSE_MAX - 2).unwrap();
+        let profile_list = Tlv::parse(&response).unwrap().find(TAG_PROFILE_INFO_LIST_OK).unwrap();
+        assert_eq!(profile_list.children().count(), EUICC_MAX_PROFILES);
+    }
+
     /// the first stored value of key in the C core's session vectors
     fn c_stored(key: &str) -> Vec<u8> {
         let path = std::format!("{}/testdata/rsp/rsp_NIST.txt", env!("CARGO_MANIFEST_DIR"));
