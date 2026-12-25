@@ -1,4 +1,4 @@
-use super::storage::{crc32, erase_in, read_from, store, stored_legacy_in, Key, Manifest};
+use super::storage::{crc32, erase_in, read_from, store, stored_legacy_in, Key, Manifest, CHUNK_SIZE};
 use super::testutil::*;
 use super::*;
 use crate::rsp::profiles::SlotId;
@@ -46,12 +46,14 @@ fn node_and_manifest_layout() {
         assert_eq!(Node::decode(&x), None, "byte {off} = {v}");
     }
     let m = Manifest { magic: 0x3143_5346, generation: 1, rfu: 0, chunks: 9, total: 31672, crc: 0xCBF4_3926 };
-    assert_eq!(hex::encode(m.encode()), "4653433101000900b87b00002639f4cb");
-    assert_eq!(Manifest::decode(&m.encode()), m);
+    assert_eq!(hex::encode(m.encode_v1()), "4653433101000900b87b00002639f4cb");
+    assert_eq!(Manifest::decode(&m.encode_v1()), Some(m));
     assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);
     assert_eq!(crc32(crc32(0, b"1234"), b"56789"), 0xCBF4_3926);
     assert_eq!(Key::chunk(SlotId::new(3).unwrap(), 1, 0xA7).as_str(), "p3BA7");
+    assert_eq!(Key::chunk(SlotId::new(239).unwrap(), 0, 0x100).as_str(), "p239A00000100");
     assert_eq!(Key::manifest(SlotId::new(0).unwrap()).as_str(), "p0F");
+    assert_eq!(Key::manifest(SlotId::new(239).unwrap()).as_str(), "p239F");
     assert_eq!(Key::legacy(SlotId::new(7).unwrap()).as_str(), "p7f");
     let mut b = Builder::new().unwrap();
     b.add(&Node { typ: FileType::Mf, size: 3, ..Node::default() }, 0xAB).unwrap();
@@ -119,17 +121,40 @@ fn builder_pages_and_links() {
     let im = b.finish().unwrap();
     assert_eq!(layout(&im), "0:4000,4000:3000,7000:9000,16000:4000,20000:4000,24000:4000,28000:1000");
     assert_eq!(im.pages.last().unwrap().cap, 1000);
-    // limits
+    // a file system image is limited by its representation and available memory, not a fixed size cap
     let mut b = Builder::new().unwrap();
-    assert_eq!(b.add(&Node { size: 512 * 1024, ..Node::default() }, 0), Some(id(0)));
-    assert!(b.add(&Node { size: 1, ..Node::default() }, 0).is_none() && b.failed());
-    assert!(b.add(&Node::default(), 0).is_none());
-    assert_eq!(b.finish().err(), Some(FsError::NoMemory));
+    assert_eq!(b.add(&Node { size: 512 * 1024 + 1, ..Node::default() }, 0), Some(id(0)));
+    assert_eq!(b.finish().unwrap().data_len, 512 * 1024 + 1);
     let mut b = Builder::new().unwrap();
     for _ in 0..NodeId::MAX_NODES {
         assert!(b.add(&Node::default(), 0).is_some());
     }
     assert!(b.add(&Node::default(), 0).is_none());
+}
+
+#[test]
+fn large_storage_requests_platform_capacity() {
+    let tp = TestPlat::new();
+    let slot = SlotId::new(0).unwrap();
+    let size = (CHUNK_SIZE * 256 + 1) as u32;
+    let mut b = Builder::new().unwrap();
+    b.add(&Node { typ: FileType::Transparent, size, ..Node::default() }, 0x5A).unwrap();
+    let im = b.finish().unwrap();
+
+    tp.st().fail_request = true;
+    assert_eq!(store(&tp, &im, slot), Err(FsError::Storage));
+    assert!(tp.st().data.is_empty());
+
+    tp.st().fail_request = false;
+    store(&tp, &im, slot).unwrap();
+    let stored = tp.st();
+    let manifest = Manifest::decode(&stored.data["p0F"]).unwrap();
+    assert_eq!(manifest.magic, 0x3243_5346);
+    assert_eq!(manifest.chunks, 257);
+    assert!(stored.data.contains_key("p0A00000100"));
+    drop(stored);
+
+    assert_eq!(read_from(&tp, slot).unwrap().to_bytes(), im.to_bytes());
 }
 
 #[test]

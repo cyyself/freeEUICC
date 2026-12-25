@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use freeeuicc::platform::{Level, Platform, RandomError, StorageError};
 
+const STORAGE_CAPACITY: u64 = 10 * 1024 * 1024;
+
 /// The platform: the directory of the card's state.
 pub struct HostPlatform {
     dir: PathBuf,
@@ -133,6 +135,37 @@ impl Platform for HostPlatform {
         }
     }
 
+    fn storage_request(&self, _size: usize) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn storage_free_nvram(&self) -> Result<u32, StorageError> {
+        let mut entries = fs::read_dir(&self.dir).map_err(|e| {
+            eprintln!("freeeuicc: reading storage directory {}: {e}", self.dir.display());
+            StorageError
+        })?;
+        let used = entries.try_fold(0u64, |used, entry| {
+            let entry = entry.map_err(|e| {
+                eprintln!("freeeuicc: reading storage directory {}: {e}", self.dir.display());
+                StorageError
+            })?;
+            let file_type = entry.file_type().map_err(|e| {
+                eprintln!("freeeuicc: reading storage entry {}: {e}", entry.path().display());
+                StorageError
+            })?;
+            if file_type.is_file() {
+                let metadata = entry.metadata().map_err(|e| {
+                    eprintln!("freeeuicc: reading storage entry {}: {e}", entry.path().display());
+                    StorageError
+                })?;
+                Ok(used.saturating_add(metadata.len()))
+            } else {
+                Ok(used)
+            }
+        })?;
+        Ok(STORAGE_CAPACITY.saturating_sub(used) as u32)
+    }
+
     fn millis(&self) -> u32 {
         self.start.elapsed().as_millis() as u32 // (wraps, as the core expects)
     }
@@ -169,11 +202,17 @@ mod tests {
         assert_eq!(p.storage_read("p0F", &mut []), None);
         p.storage_write("p0F", b"abc").unwrap();
         p.storage_write("p0f", b"de").unwrap();
+        assert_eq!(p.storage_free_nvram(), Ok(10 * 1024 * 1024 - 5));
+        let oversized = dir.join("oversized");
+        fs::File::create(&oversized).unwrap().set_len(STORAGE_CAPACITY + 1).unwrap();
+        assert_eq!(p.storage_free_nvram(), Ok(0));
+        fs::remove_file(oversized).unwrap();
         let mut b = [0u8; 2];
         assert_eq!(p.storage_read("p0F", &mut b), Some(3));
         assert_eq!(&b, b"ab");
         assert_eq!(p.storage_read("p0f", &mut []), Some(2));
         p.storage_erase("p0F").unwrap();
+        assert_eq!(p.storage_free_nvram(), Ok(10 * 1024 * 1024 - 2));
         p.storage_erase("p0F").unwrap(); // erased already
         assert_eq!(p.storage_read("p0F", &mut []), None);
         fs::remove_dir_all(&dir).unwrap();

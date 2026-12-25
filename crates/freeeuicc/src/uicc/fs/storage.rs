@@ -1,9 +1,9 @@
 //! The stored file system image of a profile slot.
 //!
 //! The image ([`Image::for_each_part`]) is cut into chunks of [`CHUNK_SIZE`]
-//! bytes (keys "p<slot><A|B><2 hex digits>"), and a manifest ("p<slot>F":
+//! bytes (keys "p<slot><A|B><hex index>"), and a manifest ("p<slot>F":
 //! generation, chunks, length, CRC) written last makes a rewrite atomic: the
-//! other generation is kept until the manifest names the new one.  An image
+//! other generation is kept until the manifest names the new one. An image
 //! stored by earlier firmware as one blob ("p<slot>f") is read as well and
 //! converted at start-up.
 
@@ -17,20 +17,23 @@ use crate::rsp::profiles::SlotId;
 
 /// A storage chunk.
 pub(super) const CHUNK_SIZE: usize = 4000;
-/// The most chunks of an image (two hex digits in the key).
-const MAX_CHUNKS: usize = 255;
-/// "FSC1"
-const MANIFEST_MAGIC: u32 = 0x3143_5346;
-const MANIFEST_SIZE: usize = 16;
+/// The most chunks of an image whose total byte length fits in a `u32`.
+const MAX_CHUNKS: usize = (u32::MAX as usize / CHUNK_SIZE) + 1;
+/// "FSC1", used for images that fit the original two-digit chunk keys.
+const MANIFEST_MAGIC_V1: u32 = 0x3143_5346;
+/// "FSC2", with a four-byte chunk count.
+const MANIFEST_MAGIC_V2: u32 = 0x3243_5346;
+const MANIFEST_V1_SIZE: usize = 16;
+const MANIFEST_V2_SIZE: usize = 18;
 
-/// The manifest of a slot's image (16 bytes, little-endian).
+/// The manifest of a slot's image (16 bytes in FSC1, 18 in FSC2; little-endian).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Manifest {
     pub(super) magic: u32,
     /// the generation of the chunks: 0 "p<slot>A..", 1 "p<slot>B.."
     pub(super) generation: u8,
     pub(super) rfu: u8,
-    pub(super) chunks: u16,
+    pub(super) chunks: u32,
     /// bytes of the image
     pub(super) total: u32,
     /// CRC-32 of the image
@@ -38,39 +41,46 @@ pub(super) struct Manifest {
 }
 
 impl Manifest {
-    pub(super) fn encode(&self) -> [u8; MANIFEST_SIZE] {
-        let mut w = layout::Writer::with_capacity(MANIFEST_SIZE);
-        w.u32(self.magic).u8(self.generation).u8(self.rfu).u16(self.chunks).u32(self.total).u32(self.crc);
+    pub(super) fn encode_v1(&self) -> [u8; MANIFEST_V1_SIZE] {
+        let mut w = layout::Writer::with_capacity(MANIFEST_V1_SIZE);
+        w.u32(self.magic).u8(self.generation).u8(self.rfu).u16(self.chunks as u16).u32(self.total).u32(self.crc);
         w.into_array()
     }
 
-    pub(super) fn decode(b: &[u8; MANIFEST_SIZE]) -> Manifest {
-        Self::read(&mut layout::Reader::new(b)).unwrap_or_default() // (the array holds every field)
+    fn encode_v2(&self) -> [u8; MANIFEST_V2_SIZE] {
+        let mut w = layout::Writer::with_capacity(MANIFEST_V2_SIZE);
+        w.u32(self.magic).u8(self.generation).u8(self.rfu).u32(self.chunks).u32(self.total).u32(self.crc);
+        w.into_array()
     }
 
-    fn read(r: &mut layout::Reader<'_>) -> Option<Manifest> {
-        Some(Manifest {
-            magic: r.u32()?,
-            generation: r.u8()?,
-            rfu: r.u8()?,
-            chunks: r.u16()?,
-            total: r.u32()?,
-            crc: r.u32()?,
-        })
+    pub(super) fn decode(b: &[u8]) -> Option<Manifest> {
+        let mut r = layout::Reader::new(b);
+        let magic = r.u32()?;
+        let generation = r.u8()?;
+        let rfu = r.u8()?;
+        let chunks = match (magic, b.len()) {
+            (MANIFEST_MAGIC_V1, MANIFEST_V1_SIZE) => u32::from(r.u16()?),
+            (MANIFEST_MAGIC_V2, MANIFEST_V2_SIZE) => r.u32()?,
+            _ => return None,
+        };
+        Some(Manifest { magic, generation, rfu, chunks, total: r.u32()?, crc: r.u32()? })
     }
 
     /// One that names a stored image.
     fn is_valid(&self) -> bool {
-        self.magic == MANIFEST_MAGIC
-            && self.generation < 2
-            && self.chunks as usize <= MAX_CHUNKS
+        self.generation < 2
+            && match self.magic {
+                MANIFEST_MAGIC_V1 => self.chunks <= 255,
+                MANIFEST_MAGIC_V2 => self.chunks as usize <= MAX_CHUNKS,
+                _ => false,
+            }
             && self.total as usize >= HEADER_SIZE
     }
 }
 
-/// A storage key of at most 5 characters.
+/// A storage key of at most 13 characters.
 pub(super) struct Key {
-    bytes: [u8; 5],
+    bytes: [u8; 13],
     len: usize,
 }
 
@@ -79,25 +89,53 @@ impl Key {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
 
-    fn slot_char(slot: SlotId) -> u8 {
-        b'0' + u8::from(slot)
+    fn for_slot(slot: SlotId) -> Key {
+        let mut key = Key { bytes: [0; 13], len: 1 };
+        key.bytes[0] = b'p';
+        let n = u8::from(slot);
+        if n >= 100 {
+            key.bytes[key.len] = b'0' + n / 100;
+            key.len += 1;
+        }
+        if n >= 10 {
+            key.bytes[key.len] = b'0' + n / 10 % 10;
+            key.len += 1;
+        }
+        key.bytes[key.len] = b'0' + n % 10;
+        key.len += 1;
+        key
+    }
+
+    fn record(slot: SlotId, record: u8) -> Key {
+        let mut key = Key::for_slot(slot);
+        key.bytes[key.len] = record;
+        key.len += 1;
+        key
     }
 
     /// "p<slot>F"
     pub(super) fn manifest(slot: SlotId) -> Key {
-        Key { bytes: [b'p', Key::slot_char(slot), b'F', 0, 0], len: 3 }
+        Key::record(slot, b'F')
     }
 
     /// "p<slot>f": the image as earlier firmware stored it
     pub(super) fn legacy(slot: SlotId) -> Key {
-        Key { bytes: [b'p', Key::slot_char(slot), b'f', 0, 0], len: 3 }
+        Key::record(slot, b'f')
     }
 
-    /// "p<slot><A|B><index, 2 hex digits>"
+    /// "p<slot><A|B><index, 2 hex digits through 255, 8 after>"
     pub(super) fn chunk(slot: SlotId, generation: u8, index: usize) -> Key {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let digits = [HEX[(index >> 4) & 15], HEX[index & 15]];
-        Key { bytes: [b'p', Key::slot_char(slot), b'A' + generation, digits[0], digits[1]], len: 5 }
+        let mut key = Key::for_slot(slot);
+        key.bytes[key.len] = b'A' + generation;
+        key.len += 1;
+        let width = if index <= u8::MAX as usize { 2 } else { 8 };
+        for i in 0..width {
+            let shift = (width - i - 1) * 4;
+            key.bytes[key.len] = HEX[(index >> shift) & 15];
+            key.len += 1;
+        }
+        key
     }
 }
 
@@ -115,11 +153,9 @@ pub(super) fn crc32(crc: u32, data: &[u8]) -> u32 {
 }
 
 fn read_manifest(p: &dyn Platform, slot: SlotId) -> Option<Manifest> {
-    let mut b = [0u8; MANIFEST_SIZE];
-    if p.storage_read(Key::manifest(slot).as_str(), &mut b) != Some(MANIFEST_SIZE) {
-        return None;
-    }
-    Some(Manifest::decode(&b)).filter(Manifest::is_valid)
+    let mut b = [0u8; MANIFEST_V2_SIZE];
+    let n = p.storage_read(Key::manifest(slot).as_str(), &mut b)?;
+    Manifest::decode(b.get(..n)?).filter(Manifest::is_valid)
 }
 
 fn key_exists(p: &dyn Platform, k: &Key) -> bool {
@@ -170,7 +206,8 @@ impl Writer<'_> {
 
     fn put(&mut self, data: &[u8]) -> Result<(), FsError> {
         self.crc = crc32(self.crc, data);
-        self.total = self.total.wrapping_add(data.len() as u32);
+        let len = u32::try_from(data.len()).map_err(|_| FsError::NoMemory)?;
+        self.total = self.total.checked_add(len).ok_or(FsError::NoMemory)?;
         let mut data = data;
         while !data.is_empty() {
             let k = (CHUNK_SIZE - self.buf.len()).min(data.len());
@@ -195,10 +232,10 @@ impl Writer<'_> {
         self.flush()?;
         let generation = self.generation;
         Ok(Manifest {
-            magic: MANIFEST_MAGIC,
+            magic: if self.chunks <= 255 { MANIFEST_MAGIC_V1 } else { MANIFEST_MAGIC_V2 },
             generation,
             rfu: 0,
-            chunks: self.chunks as u16,
+            chunks: u32::try_from(self.chunks).map_err(|_| FsError::NoMemory)?,
             total: self.total,
             crc: self.crc,
         })
@@ -207,6 +244,9 @@ impl Writer<'_> {
 
 /// Store `im` as slot's image in the storage of `p`.
 pub(super) fn store(p: &dyn Platform, im: &Image, slot: SlotId) -> Result<(), FsError> {
+    let size = im.image_size();
+    u32::try_from(size).map_err(|_| FsError::NoMemory)?;
+    p.storage_request(size).map_err(|_| FsError::Storage)?;
     let generation = match read_manifest(p, slot) {
         Some(old) => u8::from(old.generation == 0),
         None => {
@@ -222,7 +262,13 @@ pub(super) fn store(p: &dyn Platform, im: &Image, slot: SlotId) -> Result<(), Fs
     let written = w.write(im);
     drop(w);
     let m = written.and_then(|m| {
-        p.storage_write(Key::manifest(slot).as_str(), &m.encode()).map(|()| m).map_err(|_| FsError::Storage)
+        let key = Key::manifest(slot);
+        let saved = if m.magic == MANIFEST_MAGIC_V1 {
+            p.storage_write(key.as_str(), &m.encode_v1())
+        } else {
+            p.storage_write(key.as_str(), &m.encode_v2())
+        };
+        saved.map(|()| m).map_err(|_| FsError::Storage)
     });
     let m = match m {
         Ok(m) => m,

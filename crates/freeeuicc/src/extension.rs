@@ -573,7 +573,13 @@ mod tests {
         fn application_command_has_data(&self, _app: u8, _header: [u8; 5]) -> Option<bool> {
             Some(true) // (every command of its: the card's own keep the card's table)
         }
-        fn application_command(&mut self, app: u8, _: Channel, c: &Command<'_>, _: usize) -> Option<Result<Vec<u8>, Sw>> {
+        fn application_command(
+            &mut self,
+            app: u8,
+            _: Channel,
+            c: &Command<'_>,
+            _: usize,
+        ) -> Option<Result<Vec<u8>, Sw>> {
             (c.ins == 0xE2).then(|| Ok(vec![app]))
         }
         fn menu_selection(&mut self, card: &mut Euicc, item: u8, _help: bool) -> bool {
@@ -702,7 +708,10 @@ mod tests {
     impl Extension for Quits {
         fn set_up_menu(&mut self, card: &mut Euicc, _applets: &[MenuItem]) -> Option<Menu> {
             card.set_extension(None);
-            Some(Menu { title: b"Gone".to_vec(), items: vec![MenuItem { id: 1, text: b"X".to_vec(), next_action: 0, help: false }] })
+            Some(Menu {
+                title: b"Gone".to_vec(),
+                items: vec![MenuItem { id: 1, text: b"X".to_vec(), next_action: 0, help: false }],
+            })
         }
     }
 

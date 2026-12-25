@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use super::{fid, ArrRef, FileType, FsError, Image, LifeCycle, Node, NodeId, Page, PAGE_SIZE};
 use crate::loge;
 
-/// The most content an image is built with.
-const MAX_DATA_LEN: u32 = 512 * 1024;
+/// The C core's image limit, retained only when replaying its recorded vectors.
+const C_MAX_DATA_LEN: u32 = 512 * 1024;
 /// A last page with this much unused room is shrunk when the image is finished.
 const SHRINK_MIN: u32 = 256;
 
@@ -87,8 +87,10 @@ impl Builder {
         }
         let need = proto.size;
         let im = &self.image;
-        // the content never exceeds MAX_DATA_LEN
-        if need > MAX_DATA_LEN.saturating_sub(im.data_len) || im.nodes.len() >= NodeId::MAX_NODES {
+        if (crate::c_compat() && need > C_MAX_DATA_LEN.saturating_sub(im.data_len))
+            || im.data_len.checked_add(need).is_none()
+            || im.nodes.len() >= NodeId::MAX_NODES
+        {
             self.failed = true;
             return None;
         }

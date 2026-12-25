@@ -30,15 +30,14 @@ use crate::tlv::{self, Tag, Tlv, TlvBuilder};
 use crate::uicc::fs::{self, FileType};
 use crate::{loge, logi, logw, Euicc};
 
-/// The largest unprotected profile package.
-const EUICC_UPP_MAX: usize = 96 * 1024;
-/// The PE buffer at most: the largest package and a segment more.
-const PE_BUFFER_MAX: usize = EUICC_UPP_MAX + 1024;
 /// The PE buffer at the start: a PE and a segment fit (TS.48: 2.5 KB + 1 KB),
 /// so it rarely grows.
 const PE_BUFFER_INITIAL: usize = 4096;
 /// The PE buffer grows in steps of this.
 const PE_BUFFER_STEP: usize = 256;
+/// The C core's profile package limit, retained only for its recorded vectors.
+const C_EUICC_UPP_MAX: usize = 96 * 1024;
+const C_PE_BUFFER_MAX: usize = C_EUICC_UPP_MAX + 1024;
 /// The longest TLV header of a PE (tag and length): a shorter rest may be a
 /// header cut short by the end of a segment.
 const PE_HEADER_MAX: usize = 8;
@@ -951,7 +950,7 @@ impl Euicc {
             return Err(Scp03tStructureError);
         }
         // the plaintext is never longer than the protected segments
-        if len == 0 || len > EUICC_UPP_MAX {
+        if len == 0 || (crate::c_compat() && len > C_EUICC_UPP_MAX) {
             return Err(InsufficientMemory);
         }
         // the PE buffer first, then the image builder
@@ -980,13 +979,17 @@ impl Euicc {
         }
         // room for this segment's plaintext (never longer than its ciphertext)
         // after the PE so far
-        let need = self.download.pe.len() + (segment.len() - MAC_LEN);
-        if need > PE_BUFFER_MAX {
+        let need = self.download.pe.len().checked_add(segment.len() - MAC_LEN).ok_or(InsufficientMemory)?;
+        if crate::c_compat() && need > C_PE_BUFFER_MAX {
             return Err(InsufficientMemory);
         }
         let pe = &mut self.download.pe;
         if need > pe.0.capacity() {
-            pe.try_grow_to(need.next_multiple_of(PE_BUFFER_STEP)).map_err(|_| InsufficientMemory)?;
+            let capacity = need
+                .checked_add(PE_BUFFER_STEP - 1)
+                .map(|n| n / PE_BUFFER_STEP * PE_BUFFER_STEP)
+                .ok_or(InsufficientMemory)?;
+            pe.try_grow_to(capacity).map_err(|_| InsufficientMemory)?;
         }
         let plain = self.download.keys.open(segment)?;
         let d = &mut self.download;
@@ -1024,7 +1027,8 @@ impl Euicc {
                 }
                 break;
             };
-            let Some(total) = header_len.checked_add(len).filter(|&n| n <= EUICC_UPP_MAX) else {
+            let Some(total) = header_len.checked_add(len).filter(|&n| !crate::c_compat() || n <= C_EUICC_UPP_MAX)
+            else {
                 result = Err(InsufficientMemory);
                 break;
             };

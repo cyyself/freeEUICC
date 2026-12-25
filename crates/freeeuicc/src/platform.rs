@@ -74,6 +74,10 @@ pub trait Platform: Sync {
     fn storage_write(&self, key: &str, data: &[u8]) -> Result<(), StorageError>;
     /// Erase `key` (an absent key is erased already).
     fn storage_erase(&self, key: &str) -> Result<(), StorageError>;
+    /// Request additional storage.
+    fn storage_request(&self, size: usize) -> Result<(), StorageError>;
+    /// Get free NVRAM.
+    fn storage_free_nvram(&self) -> Result<u32, StorageError>;
     /// Monotonic milliseconds.
     fn millis(&self) -> u32;
     /// Write a log message.
@@ -262,6 +266,15 @@ pub mod testing {
             self.store.lock().unwrap().remove(key);
             Ok(())
         }
+
+        fn storage_request(&self, _size: usize) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn storage_free_nvram(&self) -> Result<u32, StorageError> {
+            Ok(u32::MAX)
+        }
+
         fn millis(&self) -> u32 {
             NOW.load(Ordering::Relaxed)
         }

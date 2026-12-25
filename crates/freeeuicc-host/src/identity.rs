@@ -429,6 +429,14 @@ mod tests {
             Ok(())
         }
 
+        fn storage_request(&self, _: usize) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn storage_free_nvram(&self) -> Result<u32, StorageError> {
+            Ok(u32::MAX)
+        }
+
         fn millis(&self) -> u32 {
             0
         }
