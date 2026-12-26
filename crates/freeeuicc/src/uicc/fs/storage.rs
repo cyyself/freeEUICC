@@ -68,9 +68,9 @@ impl Manifest {
     }
 }
 
-/// A storage key of at most 5 characters.
+/// A storage key of at most 7 characters ("p239AFF").
 pub(super) struct Key {
-    bytes: [u8; 5],
+    bytes: [u8; 7],
     len: usize,
 }
 
@@ -79,25 +79,49 @@ impl Key {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
 
-    fn slot_char(slot: SlotId) -> u8 {
-        b'0' + u8::from(slot)
+    fn for_slot(slot: SlotId) -> Key {
+        let mut key = Key { bytes: [0; 7], len: 1 };
+        key.bytes[0] = b'p';
+        let n = u8::from(slot);
+        if n >= 100 {
+            key.bytes[key.len] = b'0' + n / 100;
+            key.len += 1;
+        }
+        if n >= 10 {
+            key.bytes[key.len] = b'0' + (n / 10) % 10;
+            key.len += 1;
+        }
+        key.bytes[key.len] = b'0' + n % 10;
+        key.len += 1;
+        key
+    }
+
+    fn record(slot: SlotId, record: u8) -> Key {
+        let mut key = Key::for_slot(slot);
+        key.bytes[key.len] = record;
+        key.len += 1;
+        key
     }
 
     /// "p<slot>F"
     pub(super) fn manifest(slot: SlotId) -> Key {
-        Key { bytes: [b'p', Key::slot_char(slot), b'F', 0, 0], len: 3 }
+        Key::record(slot, b'F')
     }
 
     /// "p<slot>f": the image as earlier firmware stored it
     pub(super) fn legacy(slot: SlotId) -> Key {
-        Key { bytes: [b'p', Key::slot_char(slot), b'f', 0, 0], len: 3 }
+        Key::record(slot, b'f')
     }
 
     /// "p<slot><A|B><index, 2 hex digits>"
     pub(super) fn chunk(slot: SlotId, generation: u8, index: usize) -> Key {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let digits = [HEX[(index >> 4) & 15], HEX[index & 15]];
-        Key { bytes: [b'p', Key::slot_char(slot), b'A' + generation, digits[0], digits[1]], len: 5 }
+        let mut key = Key::for_slot(slot);
+        key.bytes[key.len] = b'A' + generation;
+        key.bytes[key.len + 1] = HEX[(index >> 4) & 15];
+        key.bytes[key.len + 2] = HEX[index & 15];
+        key.len += 3;
+        key
     }
 }
 
@@ -129,17 +153,21 @@ fn key_exists(p: &dyn Platform, k: &Key) -> bool {
 /// Erase the chunks from `from` on of a generation, as long as they exist.
 /// Chunks are written in order and erased from the last one down, so they
 /// always form a run from..x that an interrupted erase leaves for the next
-/// one to find; an erase that fails stops there, for the same reason.
-fn erase_chunks(p: &dyn Platform, slot: SlotId, generation: u8, from: usize) {
+/// one to find; an erase that fails stops there and returns `Err`.
+fn erase_chunks_checked(p: &dyn Platform, slot: SlotId, generation: u8, from: usize) -> Result<(), StorageError> {
     let mut end = from;
     while end <= MAX_CHUNKS && key_exists(p, &Key::chunk(slot, generation, end)) {
         end += 1;
     }
     for i in (from..end).rev() {
-        if p.storage_erase(Key::chunk(slot, generation, i).as_str()).is_err() {
-            break; // the chunks below it stay: the run is intact for the next erase
-        }
+        p.storage_erase(Key::chunk(slot, generation, i).as_str())?;
     }
+    Ok(())
+}
+
+/// Best-effort chunk cleanup (used during ordinary image replacement).
+fn erase_chunks(p: &dyn Platform, slot: SlotId, generation: u8, from: usize) {
+    let _ = erase_chunks_checked(p, slot, generation, from);
 }
 
 /// Writes an image as the chunks of one generation.
@@ -207,6 +235,12 @@ impl Writer<'_> {
 
 /// Store `im` as slot's image in the storage of `p`.
 pub(super) fn store(p: &dyn Platform, im: &Image, slot: SlotId) -> Result<(), FsError> {
+    if pending_erase_slot(p) == Some(slot) {
+        let _ = recover_pending_erase_in(p);
+        if pending_erase_slot(p) == Some(slot) {
+            return Err(FsError::Storage);
+        }
+    }
     let generation = match read_manifest(p, slot) {
         Some(old) => u8::from(old.generation == 0),
         None => {
@@ -248,7 +282,178 @@ pub(crate) fn stored_legacy(slot: SlotId) -> bool {
 }
 
 pub(super) fn stored_legacy_in(p: &dyn Platform, slot: SlotId) -> bool {
+    if pending_erase_slot(p) == Some(slot) {
+        return false;
+    }
     read_manifest(p, slot).is_none() && key_exists(p, &Key::legacy(slot))
+}
+
+/// Durable pending-erase journal ("pe"):
+/// - 17 bytes `[slot, manifest_16_bytes]`: detached chunked manifest awaiting
+///   metadata erase (restore if `p<slot>m` exists; wipe chunks + legacy if gone).
+/// - 1 byte `[slot]`: legacy-only pending cleanup after metadata erase when
+///   `p<slot>f` erase failed.
+pub(crate) const PENDING_ERASE_KEY: &str = "pe";
+const PENDING_ERASE_SIZE: usize = 1 + MANIFEST_SIZE;
+
+/// If an unresolved pending-erase journal ("pe") exists for some slot, return
+/// that slot so it is quarantined from legacy fallback, conversion, activation,
+/// and writes until recovery succeeds.
+fn pending_erase_slot(p: &dyn Platform) -> Option<SlotId> {
+    let mut pe = [0u8; PENDING_ERASE_SIZE];
+    let n = p.storage_read(PENDING_ERASE_KEY, &mut pe)?;
+    if n == 1 || n == PENDING_ERASE_SIZE {
+        SlotId::try_from(pe[0]).ok()
+    } else {
+        None
+    }
+}
+
+/// A durable two-phase filesystem erase: the 16-byte manifest ("p<slot>F") has
+/// been backed up to "pe" and detached (or a 1-byte "pe" journal has been
+/// written for a legacy-only filesystem) while chunks and legacy blobs remain
+/// intact, so a failed metadata erase or power loss can restore or finish
+/// cleanup durably.
+pub(crate) struct StagedFsErase {
+    slot: SlotId,
+    manifest: Option<[u8; MANIFEST_SIZE]>,
+    has_journal: bool,
+}
+
+impl StagedFsErase {
+    /// Restore the detached manifest so the stored filesystem remains intact.
+    /// Keeps "pe" persisted if the manifest rewrite itself fails so startup
+    /// recovery can still restore it once storage recovers.
+    pub(crate) fn rollback(self) {
+        if let Some(bytes) = self.manifest {
+            if plat().storage_write(Key::manifest(self.slot).as_str(), &bytes).is_ok() {
+                let _ = plat().storage_erase(PENDING_ERASE_KEY);
+            }
+        } else if self.has_journal {
+            let _ = plat().storage_erase(PENDING_ERASE_KEY);
+        }
+    }
+
+    /// Finish erasing any legacy blob, the now-unreferenced filesystem chunks,
+    /// and the pending-erase journal. If erasing the legacy blob or any chunk
+    /// fails, retains "pe" so startup recovery finishes cleanup and returns `Err`.
+    pub(crate) fn commit(self) -> Result<(), StorageError> {
+        let p = plat();
+        let legacy_res = p.storage_erase(Key::legacy(self.slot).as_str());
+        let c0_res = erase_chunks_checked(p, self.slot, 0, 0);
+        let c1_res = erase_chunks_checked(p, self.slot, 1, 0);
+        if legacy_res.is_err() || c0_res.is_err() || c1_res.is_err() {
+            return Err(StorageError);
+        }
+        if self.has_journal {
+            p.storage_erase(PENDING_ERASE_KEY)?;
+        }
+        Ok(())
+    }
+}
+
+/// Phase 1 of erasing `slot`'s stored image: first resolve any outstanding
+/// pending-erase journal ("pe") so an unresolved journal is never overwritten,
+/// then persist "pe" BEFORE detaching "p<slot>F" (17-byte manifest backup) or
+/// before deleting metadata for a legacy-only filesystem (1-byte cleanup
+/// record). Legacy blobs and chunks are deferred until metadata erase succeeds
+/// in `commit()`.
+pub(crate) fn prepare_erase(slot: SlotId) -> Result<StagedFsErase, StorageError> {
+    recover_pending_erase()?;
+    let p = plat();
+    let mut manifest_buf = [0u8; MANIFEST_SIZE];
+    let manifest = match p.storage_read(Key::manifest(slot).as_str(), &mut manifest_buf) {
+        Some(MANIFEST_SIZE) => Some(manifest_buf),
+        _ => None,
+    };
+    let mut has_journal = false;
+    if let Some(bytes) = manifest {
+        let mut pe = [0u8; PENDING_ERASE_SIZE];
+        pe[0] = u8::from(slot);
+        pe[1..].copy_from_slice(&bytes);
+        p.storage_write(PENDING_ERASE_KEY, &pe)?;
+        if let Err(e) = p.storage_erase(Key::manifest(slot).as_str()) {
+            // Ambiguous erase error: the manifest may already be gone (e.g.
+            // remove_file succeeded before sync_dir failed). Only clear "pe"
+            // if the manifest is confirmed intact or restored; otherwise keep
+            // "pe" persisted so startup recovery restores it.
+            if read_manifest(p, slot).is_some()
+                || p.storage_write(Key::manifest(slot).as_str(), &bytes).is_ok()
+            {
+                let _ = p.storage_erase(PENDING_ERASE_KEY);
+            }
+            return Err(e);
+        }
+        has_journal = true;
+    } else if key_exists(p, &Key::legacy(slot))
+        || key_exists(p, &Key::chunk(slot, 0, 0))
+        || key_exists(p, &Key::chunk(slot, 1, 0))
+    {
+        // Persist 1-byte cleanup journal before metadata erase so power loss
+        // or failed legacy/chunk cleanup is always recoverable on startup.
+        // Completely empty slots create no journal.
+        p.storage_write(PENDING_ERASE_KEY, &[u8::from(slot)])?;
+        has_journal = true;
+    }
+    Ok(StagedFsErase { slot, manifest, has_journal })
+}
+
+/// Recover or finalize an interrupted two-phase filesystem erase ("pe"):
+/// - 1-byte legacy cleanup record: if `p<slot>m` is gone, erase `p<slot>f` and
+///   any leftover chunks, clearing "pe" only if all erases succeed; if
+///   `p<slot>m` exists, clear stale "pe".
+/// - 17-byte manifest record:
+///   - If `p<slot>m` exists and no valid manifest is present, restore `p<slot>F`
+///     from "pe" and clear "pe".
+///   - If `p<slot>m` exists and a valid manifest is already present (e.g. after
+///     rollback or slot reuse), keep the newer valid manifest and clear stale "pe".
+///   - If `p<slot>m` is gone, erase `p<slot>f` and both chunk generations
+///     (propagating any error), then clear "pe".
+pub(crate) fn recover_pending_erase() -> Result<(), StorageError> {
+    recover_pending_erase_in(plat())
+}
+
+fn recover_pending_erase_in(p: &dyn Platform) -> Result<(), StorageError> {
+    let mut pe = [0u8; PENDING_ERASE_SIZE];
+    let Some(n) = p.storage_read(PENDING_ERASE_KEY, &mut pe) else {
+        return Ok(());
+    };
+    if n != 1 && n != PENDING_ERASE_SIZE {
+        p.storage_erase(PENDING_ERASE_KEY)?;
+        return Ok(());
+    }
+    let Ok(slot) = SlotId::try_from(pe[0]) else {
+        p.storage_erase(PENDING_ERASE_KEY)?;
+        return Ok(());
+    };
+    let meta_key = crate::rsp::profiles::profile_key(slot, crate::rsp::profiles::SlotRecord::Metadata);
+    if n == 1 {
+        if p.storage_read(&meta_key, &mut []).is_none() {
+            p.storage_erase(Key::legacy(slot).as_str())?;
+            erase_chunks_checked(p, slot, 0, 0)?;
+            erase_chunks_checked(p, slot, 1, 0)?;
+        }
+        p.storage_erase(PENDING_ERASE_KEY)?;
+        return Ok(());
+    }
+    if p.storage_read(&meta_key, &mut []).is_some() {
+        // Never overwrite an already-valid manifest (guards against stale "pe"
+        // after rollback or slot reuse with a newer profile).
+        if read_manifest(p, slot).is_none() {
+            p.storage_write(Key::manifest(slot).as_str(), &pe[1..])?;
+        }
+        p.storage_erase(PENDING_ERASE_KEY)?;
+    } else {
+        // Metadata already erased: finish cleaning up manifest (in case power
+        // was lost between writing "pe" and detaching "p<slot>F"), legacy blob,
+        // and both chunk generations.
+        p.storage_erase(Key::manifest(slot).as_str())?;
+        p.storage_erase(Key::legacy(slot).as_str())?;
+        erase_chunks_checked(p, slot, 0, 0)?;
+        erase_chunks_checked(p, slot, 1, 0)?;
+        p.storage_erase(PENDING_ERASE_KEY)?;
+    }
+    Ok(())
 }
 
 /// Remove slot's stored image (any form).  What names an image goes first,
@@ -428,6 +633,12 @@ pub(crate) fn read(slot: SlotId) -> Result<Image, FsError> {
 }
 
 pub(super) fn read_from(p: &dyn Platform, slot: SlotId) -> Result<Image, FsError> {
+    if pending_erase_slot(p) == Some(slot) {
+        let _ = recover_pending_erase_in(p);
+        if pending_erase_slot(p) == Some(slot) {
+            return Err(FsError::Corrupt);
+        }
+    }
     let manifest = read_manifest(p, slot);
     let mut r =
         Reader { p, slot, generation: 0, chunk: 0, chunks: 0, buf: Vec::new(), len: 0, pos: 0, whole: false, crc: 0 };

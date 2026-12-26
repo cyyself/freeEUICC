@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use crate::apdu::Sw;
 use crate::crypto::{self, Curve};
 use crate::platform::plat;
-use crate::rsp::profiles::{PolicyRules, EUICC_MAX_PROFILES};
+use crate::rsp::profiles::PolicyRules;
 use crate::rsp::{der, tag};
 use crate::tlv::{self, Tag, Tlv, TlvBuilder};
 use crate::{logd, loge, logw, Euicc};
@@ -485,16 +485,18 @@ impl Euicc {
     /// EUICCInfo2 (BF22): the answer of GetEUICCInfo, and part of euiccSigned1.
     fn put_euicc_info2(&self, b: &mut TlvBuilder) {
         let installed = self.profiles.used_count();
+        let degraded = self.profiles.has_unloaded();
         let m = b.open(Function::GetEuiccInfo2.tag());
         b.put(info::PROFILE_VERSION, &SAIP_VERSION);
         b.put(info::SVN, &SVN);
         b.put(info::FIRMWARE_VERSION, &FIRMWARE_VERSION);
-        let free_slots = EUICC_MAX_PROFILES.saturating_sub(installed) as u32;
+        let max_profiles = self.max_profiles();
+        let free_slots = if degraded { 0 } else { max_profiles.saturating_sub(installed) as u32 };
         let r = b.open(info::EXT_CARD_RESOURCE);
         b.put(card_resource::INSTALLED_APPLICATIONS, &[u8::try_from(installed).unwrap_or(u8::MAX)]);
         b.put(
             card_resource::FREE_NON_VOLATILE_MEMORY,
-            &(free_slots * card_resource::NON_VOLATILE_PER_SLOT).to_be_bytes(),
+            &free_slots.saturating_mul(card_resource::NON_VOLATILE_PER_SLOT).to_be_bytes(),
         );
         b.put(card_resource::FREE_VOLATILE_MEMORY, &card_resource::VOLATILE.to_be_bytes());
         b.close(r);
@@ -518,14 +520,15 @@ impl Euicc {
         ]
         .iter()
         .fold(0, |mask, bit| mask | 1 << bit);
-        if installed < EUICC_MAX_PROFILES {
+        if !degraded && installed < max_profiles {
             capabilities |= 1 << rsp_capability::ADDITIONAL_PROFILE;
         }
         b.put_bits(info::RSP_CAPABILITY, capabilities, rsp_capability::BITS);
         self.put_ci_lists(b);
         b.put_uint(info::EUICC_CATEGORY, info::BASIC_EUICC);
         // forbiddenProfilePolicyRules: PPR1 while an Operational Profile is installed
-        if self.profiles.operational_installed(None) {
+        // (or fail closed when unloaded profiles prevent verifying their classes)
+        if degraded || self.profiles.operational_installed(None) {
             b.put_bits(info::FORBIDDEN_PROFILE_POLICY_RULES, PolicyRules::PPR1.into(), PPR_BITS);
         }
         b.put(info::PP_VERSION, &PP_VERSION);
@@ -536,7 +539,7 @@ impl Euicc {
     }
 
     /// ES10b.GetEUICCInfo for EUICCInfo2 (BF22, SGP.22 5.7.8)
-    fn get_euicc_info2(&self, max: usize) -> Es10Result {
+    pub(crate) fn get_euicc_info2(&self, max: usize) -> Es10Result {
         let mut b = TlvBuilder::new(max);
         self.put_euicc_info2(&mut b);
         finish_response(b)
@@ -621,7 +624,7 @@ pub(crate) mod tests {
 
     /// every key of profiles.rs / notif.rs and of the slots' file systems and AKA journals
     pub(crate) fn rsp_keys() -> Vec<String> {
-        let mut v = vec![String::from("st"), String::from("nt")];
+        let mut v = vec![String::from("st"), String::from("nt"), String::from("ps")];
         for s in 0..8 {
             for k in ['m', 'F', 'f', 'q'] {
                 v.push(format!("p{s}{k}"));

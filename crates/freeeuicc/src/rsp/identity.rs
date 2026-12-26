@@ -663,7 +663,7 @@ impl Identity {
 
 impl Euicc {
     /// The identity may change: no profile and no notification refers to it.
-    fn check_card_empty(&self) -> Result<(), IdentityError> {
+    pub(crate) fn check_card_empty(&self) -> Result<(), IdentityError> {
         if self.profiles.any_used() {
             return Err(IdentityError::ProfilesInstalled);
         }

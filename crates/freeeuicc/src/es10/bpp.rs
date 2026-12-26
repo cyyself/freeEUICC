@@ -635,7 +635,12 @@ impl Euicc {
         match result {
             Ok(()) => {
                 let success = d.open(pir::SUCCESS);
-                let aid = self.download.step.slot().map_or(&[][..], |slot| self.profiles.get(slot).aid());
+                let aid = self
+                    .download
+                    .step
+                    .slot()
+                    .and_then(|slot| self.profiles.get(slot))
+                    .map_or(&[][..], |p| p.aid());
                 d.put(tag::ISDP_AID, aid);
                 d.put(der::OCTET_STRING, &pir::SIMA_RESPONSE_OK);
                 d.close(success);
@@ -825,11 +830,11 @@ impl Euicc {
             .find(tag::DP_PROPRIETARY_DATA)
             .and_then(|d| d.find(metadata::DP_OID).or_else(|| d.find(der::OBJECT_IDENTIFIER)));
         let dp_oid = dp_oid.filter(|o| o.len() <= metadata::DP_OID_MAX).map_or(&[][..], |o| o.val);
-        let slot = self.profiles.free_slot().ok_or(InsufficientMemory)?;
+        let slot = self.profiles.free_slot(self.max_profiles()).ok_or(InsufficientMemory)?;
         // applets a previous profile of this slot left (a deletion that lost power
         // before it finished) must not become this profile's
         self.jc_delete_slot(Some(slot));
-        self.profiles.reserve(slot, &isdp_aid(slot), dp_oid); // under construction
+        self.profiles.reserve(slot, &isdp_aid(slot), dp_oid).map_err(|_| InsufficientMemory)?; // under construction
         self.download.step = Step::IsdpCreated { slot };
         logi!("BPP: ISD-P created in slot {}", slot);
         Ok(Progress::More)
@@ -892,6 +897,9 @@ impl Euicc {
         use ErrorReason::*;
         // the request, nothing after it
         let md = Tlv::parse_exact(metadata).filter(|t| t.tag == STORE_METADATA_REQUEST).ok_or(IncorrectInputValues)?;
+        if self.profiles.has_unloaded() {
+            return Err(InsufficientMemory);
+        }
         let iccid: [u8; ICCID_LEN] =
             md.find(tag::ICCID).and_then(|t| t.val.try_into().ok()).ok_or(IncorrectInputValues)?;
         self.download.iccid = Some(iccid);

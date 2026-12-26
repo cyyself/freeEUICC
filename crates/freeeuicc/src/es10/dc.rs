@@ -377,7 +377,7 @@ impl Euicc {
         let mut delete = None;
         if fields.delete_old_profile {
             let slot = self.profiles.find_by_iccid(fields.iccid).ok_or(Undefined)?;
-            let profile = self.profiles.get(slot);
+            let profile = self.profiles.get(slot).ok_or(Undefined)?;
             if profile.is_enabled() {
                 return Err(ProfileNotInDisabledState);
             }
@@ -391,10 +391,23 @@ impl Euicc {
 
     /// The old profile deleted, with its Delete Notification(s).
     fn delete_old_profile(&mut self, old: &OldProfile<'_>) -> Result<(), VerifyError> {
-        // the Delete Notification(s) not stored: the Activation Code is not released
-        self.notify_profile_event(old.slot, NotificationEvent::Delete, old.notification_address)
-            .map_err(|_| VerifyError::Undefined)?;
-        self.erase_profile(old.slot);
+        // Persist a durable undo log ("nd") before writing Delete Notifications
+        // so power loss or rollback failure before metadata deletion restores
+        // the original notification list on startup. Once erase_profile()
+        // returns Ok (Complete or CommittedPendingCleanup), metadata is gone:
+        // keep the Delete Notifications, clear "nd", and release the AC.
+        let iccid = *self.profiles.get(old.slot).ok_or(VerifyError::Undefined)?.iccid();
+        let notif_before = self.notif.snapshot().map_err(|_| VerifyError::Undefined)?;
+        self.notif.begin_undo(old.slot, &iccid, &notif_before).map_err(|_| VerifyError::Undefined)?;
+        if self.notify_profile_event_transactional(old.slot, NotificationEvent::Delete, old.notification_address).is_err() {
+            self.notif.restore(notif_before);
+            return Err(VerifyError::Undefined);
+        }
+        if self.erase_profile(old.slot).is_err() {
+            self.notif.restore(notif_before);
+            return Err(VerifyError::Undefined);
+        }
+        self.notif.commit_undo();
         logi!("VerifyDeviceChange: profile slot {} deleted for Device Change", old.slot);
         Ok(())
     }
@@ -519,6 +532,363 @@ mod tests {
             &[0x81, 0x00],
         ] {
             assert_eq!(parse(bad).err(), Some(VerifyError::InvalidData), "{bad:02X?}");
+        }
+    }
+
+    #[test]
+    fn delete_old_profile_fails_when_erase_fails() {
+        use crate::rsp::profiles::{PolicyRules, ProfileClass};
+        let _g = crate::es10::tests::RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut e = crate::es10::tests::fresh();
+        e.cfg.max_profiles = crate::EUICC_MAX_PROFILES;
+
+        let s15 = SlotId::new(15).unwrap();
+        let mut aid = [0u8; 16];
+        aid[14] = 0x10 + 15;
+        let iccid = [0x98, 0x10, 0, 0, 0, 0, 0, 0, 0x55, 0x15];
+        let del_notif_md = crate::tlv::tlv(
+            crate::tlv::Tag(0xBF25),
+            &crate::tlv::tlv(
+                crate::rsp::tag::NOTIFICATION_CONFIGURATION_INFO,
+                &crate::tlv::tlv(
+                    crate::rsp::der::SEQUENCE,
+                    &[
+                        crate::tlv::tlv(crate::tlv::Tag(0x80), &[0x04, 0x10]), // delete (bit 3)
+                        crate::tlv::tlv(crate::tlv::Tag(0x81), b"configured.notif.example"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        let orig_fs = crate::uicc::fs::Image::empty(&[0x89; 16]).unwrap();
+        let orig_fs_size = orig_fs.image_size();
+        orig_fs.store(s15).unwrap();
+        e.profiles.reserve(s15, &aid, &[]).unwrap();
+        e.profiles.set_metadata(s15, del_notif_md, iccid, ProfileClass::OPERATIONAL, PolicyRules::default());
+        e.profiles.install(s15, 0).unwrap();
+
+        let old = OldProfile { slot: s15, notification_address: Some(b"dc.notif.example") };
+        let list_req = crate::tlv::tlv(crate::tlv::Tag(0xBF28), &[]);
+        let notif_count = |card: &Euicc| {
+            let resp = card.list_notification(&Tlv::parse(&list_req).unwrap(), 1024).unwrap();
+            Tlv::parse(&resp).unwrap().find(crate::tlv::Tag(0xA0)).unwrap().children().count()
+        };
+        assert_eq!(notif_count(&e), 0);
+
+        // 1. Partial multi-notification failure (configured notification succeeds,
+        //    oversized Device Change address fails): must roll back the first
+        //    notification and leave the profile + FS intact.
+        let oversized_addr = [b'x'; 512];
+        let old_oversized = OldProfile { slot: s15, notification_address: Some(&oversized_addr) };
+        assert_eq!(e.delete_old_profile(&old_oversized), Err(VerifyError::Undefined));
+        assert_eq!(notif_count(&e), 0);
+        e.notif.load();
+        assert_eq!(notif_count(&e), 0);
+        assert!(e.profiles.installed_profile(s15).is_some());
+        assert_eq!(crate::uicc::fs::read(s15).unwrap().image_size(), orig_fs_size);
+
+        // 2. Notification persistence failure ("nt") must reject Device Change while
+        //    keeping the old profile + FS intact (recoverable) and zero false notifications.
+        {
+            let _fail = crate::platform::testing::fail_storage_key("nt");
+            assert_eq!(e.delete_old_profile(&old), Err(VerifyError::Undefined));
+        }
+        assert!(e.profiles.installed_profile(s15).is_some());
+        assert!(crate::platform::storage_get("p15F").is_some());
+        assert!(crate::platform::storage_get("p15m").is_some());
+        assert_eq!(notif_count(&e), 0);
+        e.notif.load();
+        e.profiles.load("");
+        assert!(e.profiles.installed_profile(s15).is_some());
+        assert_eq!(crate::uicc::fs::read(s15).unwrap().image_size(), orig_fs_size);
+        assert_eq!(notif_count(&e), 0);
+
+        // 3. Filesystem erase failure must reject Device Change without deleting metadata
+        //    or leaving a durable false Delete Notification.
+        {
+            let _fail = crate::platform::testing::fail_storage_key("p15F");
+            assert_eq!(e.delete_old_profile(&old), Err(VerifyError::Undefined));
+        }
+        assert!(e.profiles.installed_profile(s15).is_some());
+        assert!(crate::platform::storage_get("p15F").is_some());
+        assert!(crate::platform::storage_get("p15m").is_some());
+        assert_eq!(crate::uicc::fs::read(s15).unwrap().image_size(), orig_fs_size);
+        assert_eq!(notif_count(&e), 0);
+        e.notif.load();
+        assert_eq!(notif_count(&e), 0);
+
+        // 4. Metadata erase failure ("p15m") must roll back the detached FS manifest
+        //    AND notifications so both metadata and full readable FS survive reload.
+        {
+            let _fail = crate::platform::testing::fail_storage_key("p15m");
+            assert_eq!(e.delete_old_profile(&old), Err(VerifyError::Undefined));
+        }
+        e.notif.load();
+        e.profiles.load("");
+        assert!(e.profiles.installed_profile(s15).is_some());
+        assert_eq!(crate::uicc::fs::read(s15).unwrap().image_size(), orig_fs_size);
+        assert_eq!(notif_count(&e), 0);
+
+        // 5. Retry succeeds once storage works again and queues both Delete Notifications.
+        assert_eq!(e.delete_old_profile(&old), Ok(()));
+        assert!(e.profiles.installed_profile(s15).is_none());
+        assert_eq!(notif_count(&e), 2);
+
+        // 6. Legacy-only profile with post-commit "p15f" cleanup failure:
+        //    metadata is deleted (committed), so Device Change MUST keep the
+        //    Delete Notifications and return Ok(()) to release the Activation Code,
+        //    while durable 1-byte "pe" finishes erasing "p15f" on next startup.
+        e.notif.clear();
+        let legacy_bytes = crate::uicc::fs::Image::empty(&[0x77; 16]).unwrap().to_bytes();
+        crate::platform::plat().storage_write("p15f", &legacy_bytes).unwrap();
+        let del_notif_md2 = crate::tlv::tlv(
+            crate::tlv::Tag(0xBF25),
+            &crate::tlv::tlv(
+                crate::rsp::tag::NOTIFICATION_CONFIGURATION_INFO,
+                &crate::tlv::tlv(
+                    crate::rsp::der::SEQUENCE,
+                    &[
+                        crate::tlv::tlv(crate::tlv::Tag(0x80), &[0x04, 0x10]),
+                        crate::tlv::tlv(crate::tlv::Tag(0x81), b"configured.notif.example"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        e.profiles.reserve(s15, &aid, &[]).unwrap();
+        e.profiles.set_metadata(s15, del_notif_md2, iccid, ProfileClass::OPERATIONAL, PolicyRules::default());
+        e.profiles.install(s15, 0).unwrap();
+        {
+            let _fail_legacy = crate::platform::testing::fail_storage_key("p15f");
+            assert_eq!(e.delete_old_profile(&old), Ok(()));
+        }
+        assert!(e.profiles.installed_profile(s15).is_none());
+        assert_eq!(notif_count(&e), 2);
+        assert_eq!(crate::platform::storage_get("pe").unwrap(), alloc::vec![15u8]);
+        assert!(crate::platform::storage_get("p15f").is_some());
+        e.profiles.load("");
+        assert!(crate::platform::storage_get("p15f").is_none());
+        assert!(crate::platform::storage_get("pe").is_none());
+
+        // 7. Ambiguous metadata erase ("p15m" removed before returning Err):
+        //    erase_profile_raw() sees metadata is gone and commits the deletion
+        //    so Device Change keeps the Delete Notifications and returns Ok(()).
+        e.notif.clear();
+        crate::uicc::fs::Image::empty(&[0x66; 16]).unwrap().store(s15).unwrap();
+        let del_notif_md3 = crate::tlv::tlv(
+            crate::tlv::Tag(0xBF25),
+            &crate::tlv::tlv(
+                crate::rsp::tag::NOTIFICATION_CONFIGURATION_INFO,
+                &crate::tlv::tlv(
+                    crate::rsp::der::SEQUENCE,
+                    &[
+                        crate::tlv::tlv(crate::tlv::Tag(0x80), &[0x04, 0x10]),
+                        crate::tlv::tlv(crate::tlv::Tag(0x81), b"configured.notif.example"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        e.profiles.reserve(s15, &aid, &[]).unwrap();
+        e.profiles.set_metadata(s15, del_notif_md3, iccid, ProfileClass::OPERATIONAL, PolicyRules::default());
+        e.profiles.install(s15, 0).unwrap();
+        {
+            let _fail_after = crate::platform::testing::fail_storage_erase_after_delete("p15m");
+            assert_eq!(e.delete_old_profile(&old), Ok(()));
+        }
+        assert!(e.profiles.installed_profile(s15).is_none());
+        assert_eq!(notif_count(&e), 2);
+        assert!(crate::platform::storage_get("pe").is_none());
+
+        // 8. Power loss after persisting Delete Notifications and detaching FS
+        //    manifest, BEFORE metadata deletion: startup recovery restores BOTH
+        //    the original filesystem (via "pe") and original notification list (via "nd").
+        e.notif.clear();
+        let orig_im8 = crate::uicc::fs::Image::empty(&[0x33; 16]).unwrap();
+        let orig_bytes8 = orig_im8.to_bytes();
+        orig_im8.store(s15).unwrap();
+        let del_notif_md4 = crate::tlv::tlv(
+            crate::tlv::Tag(0xBF25),
+            &crate::tlv::tlv(
+                crate::rsp::tag::NOTIFICATION_CONFIGURATION_INFO,
+                &crate::tlv::tlv(
+                    crate::rsp::der::SEQUENCE,
+                    &[
+                        crate::tlv::tlv(crate::tlv::Tag(0x80), &[0x04, 0x10]),
+                        crate::tlv::tlv(crate::tlv::Tag(0x81), b"configured.notif.example"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        e.profiles.reserve(s15, &aid, &[]).unwrap();
+        e.profiles.set_metadata(s15, del_notif_md4, iccid, ProfileClass::OPERATIONAL, PolicyRules::default());
+        e.profiles.install(s15, 0).unwrap();
+
+        let snap = e.notif.snapshot().unwrap();
+        e.notif.begin_undo(s15, &iccid, &snap).unwrap();
+        e.notify_profile_event(s15, NotificationEvent::Delete, old.notification_address).unwrap();
+        assert_eq!(notif_count(&e), 2);
+        let staged = crate::uicc::fs::prepare_erase(s15).unwrap();
+        drop(staged); // simulate power loss before "p15m" erase!
+
+        // 8a. If restoring "nt" fails during startup undo recovery, notifications
+        //     must fail closed (uncommitted Delete Notifications not exposed,
+        //     mutations fail) until recovery succeeds.
+        {
+            let _fail_nt = crate::platform::testing::fail_storage_key("nt");
+            e.notif.load();
+            assert_eq!(notif_count(&e), 0);
+            assert!(!e.notif.is_empty());
+            assert!(e.notif.snapshot().is_err());
+        }
+        // 8b. Once storage recovers, reboot restores BOTH FS ("pe") and "nt" ("nd").
+        e.notif.load();
+        e.profiles.load("");
+        assert_eq!(notif_count(&e), 0);
+        assert!(e.notif.is_empty());
+        assert!(crate::platform::storage_get("nd").is_none());
+        assert!(crate::platform::storage_get("pe").is_none());
+        assert!(e.profiles.installed_profile(s15).is_some());
+        assert_eq!(crate::uicc::fs::read(s15).unwrap().to_bytes(), orig_bytes8);
+
+        // 9. Failed "nd" cleanup after successful rollback must fail closed
+        //    until "nd" is cleared so subsequent notifications are never lost.
+        {
+            let _fail_meta = crate::platform::testing::fail_storage_key("p15m");
+            let _fail_nd_erase = crate::platform::testing::fail_storage_erase_key("nd");
+            assert_eq!(e.delete_old_profile(&old), Err(VerifyError::Undefined));
+            assert!(crate::platform::storage_get("nd").is_some());
+            // Notifications fail closed while "nd" cannot be cleared.
+            assert!(e.notify_profile_event(s15, NotificationEvent::Enable, Some(b"blocked.example")).is_err());
+        }
+        // Once storage recovers, load() clears "nd" and new notifications survive reload.
+        e.notif.load();
+        assert!(crate::platform::storage_get("nd").is_none());
+        e.notify_profile_event(s15, NotificationEvent::Enable, Some(b"after.rollback.example")).unwrap();
+        assert_eq!(notif_count(&e), 1);
+        e.notif.load();
+        assert_eq!(notif_count(&e), 1);
+        e.notif.clear();
+
+        // 10. Stale committed "nd" after fail_storage_erase_key("nd") + SAME-ICCID
+        //     reinstallation into slot 15: install() resolves "nd" first (or fails
+        //     closed if "nd" still cannot be erased), so committed + later
+        //     notifications survive reboot.
+        {
+            let _fail_nd_erase = crate::platform::testing::fail_storage_erase_key("nd");
+            assert_eq!(e.delete_old_profile(&old), Ok(()));
+            assert!(e.profiles.installed_profile(s15).is_none());
+            assert!(crate::platform::storage_get("nd").is_some());
+            assert_eq!(notif_count(&e), 2);
+            // Reinstalling while "nd" still cannot be cleared fails closed.
+            e.profiles.reserve(s15, &aid, &[]).unwrap();
+            e.profiles.set_metadata(s15, alloc::vec::Vec::new(), iccid, ProfileClass::OPERATIONAL, PolicyRules::default());
+            assert!(e.profiles.install(s15, 0).is_err());
+        }
+        // Once "nd" can be cleared, reinstalling the SAME ICCID clears stale "nd"
+        // and all 3 notifications survive reboot.
+        crate::uicc::fs::Image::empty(&[0x99; 16]).unwrap().store(s15).unwrap();
+        e.profiles.install(s15, 0).unwrap();
+        assert!(crate::platform::storage_get("nd").is_none());
+        e.notify_profile_event(s15, NotificationEvent::Enable, Some(b"later.notif.example")).unwrap();
+        assert_eq!(notif_count(&e), 3);
+        e.notif.load();
+        e.profiles.load("");
+        assert!(crate::platform::storage_get("nd").is_none());
+        assert_eq!(notif_count(&e), 3);
+
+        // 11. Active Device Change undo log ("nd") must survive a failed "nt"
+        //     write inside notify_profile_event() (reload_list does not erase "nd"),
+        //     and ordinary delete_profile / euicc_memory_reset must fail closed
+        //     while an interrupted Device Change's "nd" cannot be recovered.
+        e.notif.clear();
+        e.notify_profile_event(s15, NotificationEvent::Enable, Some(b"preexisting.example")).unwrap();
+        assert_eq!(notif_count(&e), 1);
+        let snap11 = e.notif.snapshot().unwrap();
+        e.notif.begin_undo(s15, &iccid, &snap11).unwrap();
+        {
+            let _fail_nt = crate::platform::testing::fail_storage_key("nt");
+            assert!(e.notify_profile_event(s15, NotificationEvent::Delete, old.notification_address).is_err());
+        }
+        // "nd" is still present after the failed "nt" write inside add_inner().
+        assert!(crate::platform::storage_get("nd").is_some());
+        // Now persist an uncommitted Delete Notification (simulating power loss
+        // before outer rollback), then fail boot recovery on "nt":
+        e.notify_profile_event(s15, NotificationEvent::Delete, old.notification_address).unwrap();
+        {
+            let _fail_nt = crate::platform::testing::fail_storage_key("nt");
+            e.notif.load();
+            assert!(e.notif.has_load_failed());
+            // Neither ordinary DeleteProfile nor eUICCMemoryReset may erase p15m
+            // while "nd" recovery is unresolved.
+            assert_eq!(e.delete_profile(s15), Err(crate::rsp::profiles::ProfileError::NotStored));
+            let reset_req = crate::tlv::tlv(
+                crate::rsp::tag::EUICC_MEMORY_RESET,
+                &crate::tlv::tlv(crate::tlv::Tag(0x82), &[0x00, 0x80]),
+            );
+            let reset_err = Ok(crate::tlv::tlv(
+                crate::rsp::tag::EUICC_MEMORY_RESET,
+                &crate::tlv::tlv(crate::tlv::Tag(0x80), &[127]),
+            ));
+            assert_eq!(e.euicc_memory_reset(&Tlv::parse(&reset_req).unwrap(), 64), reset_err);
+            assert!(e.profiles.installed_profile(s15).is_some());
+        }
+        // Once storage recovers, reboot restores the original 1 pre-existing notification.
+        e.notif.load();
+        assert!(crate::platform::storage_get("nd").is_none());
+        assert_eq!(notif_count(&e), 1);
+
+        // 12. Ambiguous "nd" write failure (persists "nd" then returns Err):
+        //     begin_undo() cleans up "nd" so subsequent notification updates
+        //     are never rolled back on reboot.
+        {
+            let _fail_after_write = crate::platform::testing::fail_storage_write_after_persist("nd");
+            assert_eq!(e.delete_old_profile(&old), Err(VerifyError::Undefined));
+        }
+        assert!(crate::platform::storage_get("nd").is_none());
+        e.notify_profile_event(s15, NotificationEvent::Enable, Some(b"after.ambiguous.nd")).unwrap();
+        assert_eq!(notif_count(&e), 2);
+        e.notif.load();
+        assert_eq!(notif_count(&e), 2);
+
+        // 13. Transactional Device Change notification overflow (16 distinct
+        //     configured Delete Notification addresses + 17th Device Change
+        //     address): must reject without self-evicting, roll back notifications,
+        //     and keep the profile + FS intact across reboot.
+        let mut entries = alloc::vec::Vec::new();
+        for i in 0u8..16 {
+            let addr = [b'd', b'0' + (i / 10), b'0' + (i % 10), b'.', b'e', b'x'];
+            entries.extend_from_slice(&crate::tlv::tlv(
+                crate::rsp::der::SEQUENCE,
+                &[
+                    crate::tlv::tlv(crate::tlv::Tag(0x80), &[0x04, 0x10]),
+                    crate::tlv::tlv(crate::tlv::Tag(0x81), &addr),
+                ]
+                .concat(),
+            ));
+        }
+        let md_16 = crate::tlv::tlv(
+            crate::tlv::Tag(0xBF25),
+            &crate::tlv::tlv(crate::rsp::tag::NOTIFICATION_CONFIGURATION_INFO, &entries),
+        );
+        e.profiles.release(s15);
+        let im13 = crate::uicc::fs::Image::empty(&[0x22; 16]).unwrap();
+        let bytes13 = im13.to_bytes();
+        im13.store(s15).unwrap();
+        e.profiles.reserve(s15, &aid, &[]).unwrap();
+        e.profiles.set_metadata(s15, md_16, iccid, ProfileClass::OPERATIONAL, PolicyRules::default());
+        e.profiles.install(s15, 0).unwrap();
+        assert_eq!(e.delete_old_profile(&old), Err(VerifyError::Undefined));
+        e.notif.load();
+        e.profiles.load("");
+        assert_eq!(notif_count(&e), 2);
+        assert!(e.profiles.installed_profile(s15).is_some());
+        assert_eq!(crate::uicc::fs::read(s15).unwrap().to_bytes(), bytes13);
+
+        e.factory_reset();
+        for k in crate::es10::tests::rsp_keys() {
+            let _ = crate::platform::plat().storage_erase(&k);
         }
     }
 }

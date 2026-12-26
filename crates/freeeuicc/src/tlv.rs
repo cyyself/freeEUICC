@@ -349,7 +349,11 @@ impl TlvBuilder {
 
     /// `n` more bytes fit; else the builder has overflowed.
     fn reserve(&mut self, n: usize) -> Result<(), Overflow> {
-        if self.overflowed || self.buf.len() + n > self.capacity {
+        if self.overflowed || self.buf.len().checked_add(n).is_none_or(|total| total > self.capacity) {
+            self.overflowed = true;
+            return Err(Overflow);
+        }
+        if self.buf.try_reserve(n).is_err() {
             self.overflowed = true;
             return Err(Overflow);
         }
@@ -381,12 +385,36 @@ impl TlvBuilder {
         };
         let ll = len_size(content);
         if ll > 1 {
-            if self.reserve(ll - 1).is_err() {
+            let extra = ll - 1;
+            if self.reserve(extra).is_err() {
                 return;
             }
-            let mut lb = Vec::with_capacity(4);
-            encode_len(&mut lb, content);
-            self.buf.splice(mark..mark + 1, lb);
+            let mut lb = [0u8; 4];
+            let lb_len = match content {
+                0x80..=0xFF => {
+                    lb[0] = 0x81;
+                    lb[1] = content as u8;
+                    2
+                }
+                0x100..=0xFFFF => {
+                    lb[0] = 0x82;
+                    lb[1] = (content >> 8) as u8;
+                    lb[2] = content as u8;
+                    3
+                }
+                _ => {
+                    lb[0] = 0x83;
+                    lb[1] = (content >> 16) as u8;
+                    lb[2] = (content >> 8) as u8;
+                    lb[3] = content as u8;
+                    4
+                }
+            };
+            debug_assert_eq!(lb_len, ll);
+            let old_len = self.buf.len();
+            self.buf.resize(old_len + extra, 0);
+            self.buf.copy_within(mark + 1..old_len, mark + ll);
+            self.buf[mark..mark + ll].copy_from_slice(&lb[..lb_len]);
         } else {
             self.buf[mark] = content as u8; // below 0x80: one length byte
         }

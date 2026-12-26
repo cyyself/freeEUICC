@@ -91,7 +91,7 @@ pub fn erase_all(more: &[&str]) {
     for s in 0..8 {
         slot_keys(s).iter().for_each(|k| _ = p.storage_erase(k));
     }
-    for k in ["st", "nt", "jcs", "jtk", "jac", "idn", "selftest"].iter().chain(more) {
+    for k in ["st", "ps", "nt", "jcs", "jtk", "jac", "idn", "selftest"].iter().chain(more) {
         p.storage_erase(k).unwrap();
     }
     (0..crate::javacard::JC_MAX_PKGS).for_each(|i| _ = p.storage_erase(&format!("jcp{i}")));

@@ -37,7 +37,7 @@ use crate::rsp::profiles::SlotId;
 
 pub(crate) use builder::Builder;
 pub(crate) use fcp::{descriptor, tag};
-pub(crate) use storage::{erase, read, stored_legacy};
+pub(crate) use storage::{erase, prepare_erase, read, recover_pending_erase, stored_legacy};
 
 /// File identifiers of TS 102 221 (13) and of the internal files of a profile.
 pub(crate) mod fid {

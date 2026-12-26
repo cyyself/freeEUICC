@@ -6,8 +6,8 @@
 //!   kind 2: data = NotificationMetadata (BF2F), signed on retrieval
 //! cred is the index of the credential set the notification is signed with.
 
-use alloc::vec;
 use alloc::vec::Vec;
+use crate::loge;
 use core::fmt;
 
 use crate::apdu::Sw;
@@ -25,6 +25,14 @@ const EUICC_MAX_NOTIFS: usize = 16;
 const EUICC_NOTIF_BUF_SIZE: usize = 8192;
 
 const KEY: &str = "nt";
+/// Durable undo log for Device Change notification rollback ("nd"):
+/// `[slot_u8, iccid_10_bytes, pre_transaction_nt_bytes...]`. Written before
+/// persisting Device Change Delete Notifications so power loss or rollback
+/// failure before metadata deletion restores the original notification list on
+/// startup, while a stale committed "nd" after slot reuse (different ICCID)
+/// never rolls back committed or subsequent notifications.
+const PENDING_NOTIF_KEY: &str = "nd";
+const PENDING_NOTIF_HEADER: usize = 1 + 10;
 /// a record's kind, length (big-endian) and credential set
 const RECORD_HEADER: usize = 4;
 /// record kind: a signed ProfileInstallationResult
@@ -182,14 +190,50 @@ fn record_len(list: &[u8], off: usize) -> usize {
 #[derive(Default)]
 pub(crate) struct Notifications {
     list: Vec<u8>,
+    /// True when persisted notifications could not be loaded due to OOM.
+    /// Mutations fail closed until a subsequent `load()` succeeds so durable
+    /// pending notifications are never overwritten with an empty list.
+    load_failed: bool,
 }
 
 impl Notifications {
-    /// The stored list (up to the first record that runs past its end).
+    /// The stored list (up to the first record that runs past its end),
+    /// allocated fallibly to the actual stored length.
     pub(crate) fn load(&mut self) {
-        let mut buf = vec![0u8; EUICC_NOTIF_BUF_SIZE];
+        self.load_inner(false);
+    }
+
+    fn load_inner(&mut self, fail_oom: bool) {
+        self.load_failed = false;
+        if Self::recover_pending_undo().is_err() {
+            loge!("failed to recover pending notification undo log");
+            self.list.clear();
+            self.load_failed = true;
+            return;
+        }
+        self.reload_list(fail_oom);
+    }
+
+    /// Reload only `"nt"` from storage without touching any active `"nd"` undo log.
+    fn reload_list(&mut self, fail_oom: bool) {
+        let Some(stored_len) = plat().storage_read(KEY, &mut []) else {
+            self.list.clear();
+            return;
+        };
+        if stored_len == 0 || stored_len > EUICC_NOTIF_BUF_SIZE {
+            self.list.clear();
+            return;
+        }
+        let mut buf = Vec::new();
+        if fail_oom || buf.try_reserve_exact(stored_len).is_err() {
+            loge!("out of memory loading notifications ({} bytes)", stored_len);
+            self.list.clear();
+            self.load_failed = true;
+            return;
+        }
+        buf.resize(stored_len, 0);
         let len = match plat().storage_read(KEY, &mut buf) {
-            Some(r) if r > 0 && r <= EUICC_NOTIF_BUF_SIZE => r,
+            Some(r) if r > 0 && r <= stored_len => r,
             _ => 0,
         };
         let mut off = 0;
@@ -204,15 +248,139 @@ impl Notifications {
         self.list = buf;
     }
 
-    /// No notification is pending.
+    /// True when stored notifications or undo recovery failed to load.
+    pub(crate) fn has_load_failed(&self) -> bool {
+        self.load_failed
+    }
+
+    /// Snapshot the encoded notification list for transactional rollback
+    /// (fallible so constrained embedded heaps never abort).
+    pub(crate) fn snapshot(&self) -> Result<Vec<u8>, NotificationError> {
+        self.snapshot_inner(false)
+    }
+
+    fn snapshot_inner(&self, fail_oom: bool) -> Result<Vec<u8>, NotificationError> {
+        if self.load_failed {
+            return Err(NotificationError::StorageFailed);
+        }
+        let mut copy = Vec::new();
+        if fail_oom || copy.try_reserve_exact(self.list.len()).is_err() {
+            return Err(NotificationError::StorageFailed);
+        }
+        copy.extend_from_slice(&self.list);
+        Ok(copy)
+    }
+
+    /// Begin a durable notification undo log ("nd") for `(slot, iccid)` before
+    /// persisting Device Change Delete Notifications. Resolves any prior
+    /// undo log first so an unresolved undo log is never overwritten.
+    pub(crate) fn begin_undo(&mut self, slot: SlotId, iccid: &[u8; 10], snapshot: &[u8]) -> Result<(), NotificationError> {
+        if self.load_failed {
+            return Err(NotificationError::StorageFailed);
+        }
+        Self::recover_pending_undo()?;
+        let mut undo = Vec::new();
+        undo.try_reserve_exact(PENDING_NOTIF_HEADER + snapshot.len())
+            .map_err(|_| NotificationError::StorageFailed)?;
+        undo.push(u8::from(slot));
+        undo.extend_from_slice(iccid);
+        undo.extend_from_slice(snapshot);
+        if plat().storage_write(PENDING_NOTIF_KEY, &undo).is_err() {
+            // Ambiguous write error (e.g. rename ok + sync_dir fail): if "nd"
+            // was persisted, erase it or fail closed so it can never later roll
+            // back unrelated notification changes.
+            if plat().storage_read(PENDING_NOTIF_KEY, &mut []).is_some()
+                && plat().storage_erase(PENDING_NOTIF_KEY).is_err()
+            {
+                self.load();
+            }
+            return Err(NotificationError::StorageFailed);
+        }
+        Ok(())
+    }
+
+    /// Clear the durable undo log ("nd") after the deletion has committed.
+    pub(crate) fn commit_undo(&self) {
+        let _ = plat().storage_erase(PENDING_NOTIF_KEY);
+    }
+
+    /// Restore a previously snapshotted notification list and persist it.
+    /// Clears "nd" only if persisting the restored list succeeds; otherwise
+    /// "nd" remains on disk and `load()` fails closed until recovery succeeds.
+    pub(crate) fn restore(&mut self, snapshot: Vec<u8>) {
+        if self.load_failed {
+            return;
+        }
+        self.list = snapshot;
+        if self.save().is_err() || plat().storage_erase(PENDING_NOTIF_KEY).is_err() {
+            self.load();
+        }
+    }
+
+    /// Reconcile a durable Device Change notification undo log ("nd") on
+    /// startup (or before installing a profile into a reused slot):
+    /// - If `p<slot>m` still exists with the SAME ICCID (interrupted before
+    ///   metadata deletion, or rollback write failed), restore the
+    ///   pre-transaction notification list into `"nt"` and clear `"nd"`.
+    /// - If `p<slot>m` is gone OR now holds a different profile (slot reused
+    ///   after a failed `commit_undo()` erase), keep `"nt"` intact and clear
+    ///   stale `"nd"`.
+    pub(crate) fn recover_pending_undo() -> Result<(), NotificationError> {
+        let p = plat();
+        let Some(len) = p.storage_read(PENDING_NOTIF_KEY, &mut []) else {
+            return Ok(());
+        };
+        if len < PENDING_NOTIF_HEADER || len > PENDING_NOTIF_HEADER + EUICC_NOTIF_BUF_SIZE {
+            p.storage_erase(PENDING_NOTIF_KEY).map_err(|_| NotificationError::StorageFailed)?;
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| NotificationError::StorageFailed)?;
+        buf.resize(len, 0);
+        let Some(n) = p.storage_read(PENDING_NOTIF_KEY, &mut buf) else {
+            return Ok(());
+        };
+        let n = n.min(len);
+        if n < PENDING_NOTIF_HEADER {
+            p.storage_erase(PENDING_NOTIF_KEY).map_err(|_| NotificationError::StorageFailed)?;
+            return Ok(());
+        }
+        let Ok(slot) = SlotId::try_from(buf[0]) else {
+            p.storage_erase(PENDING_NOTIF_KEY).map_err(|_| NotificationError::StorageFailed)?;
+            return Ok(());
+        };
+        let nd_iccid: [u8; 10] = buf[1..PENDING_NOTIF_HEADER].try_into().unwrap();
+        if crate::rsp::profiles::stored_iccid(slot) == Some(nd_iccid) {
+            // Original profile survived: restore the pre-transaction notification list.
+            let orig = &buf[PENDING_NOTIF_HEADER..n];
+            if orig.is_empty() {
+                p.storage_erase(KEY).map_err(|_| NotificationError::StorageFailed)?;
+            } else {
+                p.storage_write(KEY, orig).map_err(|_| NotificationError::StorageFailed)?;
+            }
+        }
+        p.storage_erase(PENDING_NOTIF_KEY).map_err(|_| NotificationError::StorageFailed)?;
+        Ok(())
+    }
+
+    /// No notification is pending (fails closed when stored notifications could
+    /// not be loaded on boot so identity replacement cannot bypass them).
     pub(crate) fn is_empty(&self) -> bool {
-        self.list.is_empty()
+        !self.load_failed && self.list.is_empty()
     }
 
     /// Drop every notification (factory reset).
     pub(crate) fn clear(&mut self) {
         self.list.clear();
-        let _ = self.save();
+        if self.save().is_ok() {
+            self.load_failed = false;
+            let _ = plat().storage_erase(PENDING_NOTIF_KEY);
+        } else {
+            self.load();
+            if self.list.is_empty() && plat().storage_read(KEY, &mut []).is_some_and(|n| n > 0) {
+                self.load_failed = true;
+            }
+        }
     }
 
     fn save(&self) -> Result<(), NotificationError> {
@@ -247,30 +415,51 @@ impl Notifications {
         c
     }
 
-    fn drop_oldest(&mut self) {
-        if self.list.len() < RECORD_HEADER {
-            self.list.clear(); // not a record (the load keeps none)
-            return;
-        }
-        let l = (RECORD_HEADER + record_len(&self.list, 0)).min(self.list.len());
-        self.list.drain(..l);
+    /// Append a record (the oldest go to make room) and store the list.
+    /// Reserves required capacity fallibly before evicting or mutating so an
+    /// OOM failure leaves RAM and durable notifications unchanged.
+    fn add(&mut self, kind: u8, cred: u8, data: &[u8]) -> Result<(), NotificationError> {
+        self.add_inner(kind, cred, data, false)
     }
 
-    /// Append a record (the oldest go to make room) and store the list.
-    fn add(&mut self, kind: u8, cred: u8, data: &[u8]) -> Result<(), NotificationError> {
-        if data.len() + RECORD_HEADER > EUICC_NOTIF_BUF_SIZE {
+    fn add_inner(&mut self, kind: u8, cred: u8, data: &[u8], fail_oom: bool) -> Result<(), NotificationError> {
+        if self.load_failed {
+            return Err(NotificationError::StorageFailed);
+        }
+        let needed = RECORD_HEADER.checked_add(data.len()).ok_or(NotificationError::TooLarge)?;
+        if needed > EUICC_NOTIF_BUF_SIZE {
             return Err(NotificationError::TooLarge);
         }
-        while (self.list.len() + RECORD_HEADER + data.len() > EUICC_NOTIF_BUF_SIZE || self.count() >= EUICC_MAX_NOTIFS)
-            && !self.list.is_empty()
+        let mut drop_bytes = 0usize;
+        let mut remaining_count = self.count();
+        while (self.list.len() - drop_bytes + needed > EUICC_NOTIF_BUF_SIZE || remaining_count >= EUICC_MAX_NOTIFS)
+            && drop_bytes < self.list.len()
         {
-            self.drop_oldest();
+            let rem = self.list.len() - drop_bytes;
+            if rem < RECORD_HEADER {
+                drop_bytes = self.list.len();
+                break;
+            }
+            let l = (RECORD_HEADER + record_len(&self.list, drop_bytes)).min(rem);
+            drop_bytes += l;
+            remaining_count = remaining_count.saturating_sub(1);
+        }
+        let target_len = (self.list.len() - drop_bytes) + needed;
+        if fail_oom
+            || (target_len > self.list.capacity() && self.list.try_reserve(target_len - self.list.len()).is_err())
+        {
+            return Err(NotificationError::StorageFailed);
+        }
+        if drop_bytes > 0 {
+            self.list.drain(..drop_bytes);
         }
         let len = (data.len() as u16).to_be_bytes();
         self.list.extend_from_slice(&[kind, cred, len[0], len[1]]);
         self.list.extend_from_slice(data);
         if let Err(e) = self.save() {
-            self.load(); // not stored: the list as it is stored (nothing dropped, nothing added)
+            // Reload only "nt" without running undo recovery so an active
+            // Device Change transaction's "nd" journal is never cleared early.
+            self.reload_list(false);
             return Err(e);
         }
         Ok(())
@@ -279,6 +468,9 @@ impl Notifications {
     /// Remove the notification with this sequence number and store the
     /// list; if it cannot be stored, it stays in the list (as in storage).
     fn remove(&mut self, seq: SequenceNumber) -> Result<(), NotificationError> {
+        if self.load_failed {
+            return Err(NotificationError::StorageFailed);
+        }
         let mut off = 0;
         while off + RECORD_HEADER <= self.list.len() {
             let len = record_len(&self.list, off);
@@ -298,6 +490,14 @@ impl Notifications {
     }
 }
 
+/// Snapshot of a profile's notification parameters captured before deletion so
+/// Delete Notifications are only published once erasure succeeds.
+pub(crate) struct StagedNotification {
+    metadata: Vec<u8>,
+    iccid: [u8; 10],
+    cred: usize,
+}
+
 impl Euicc {
     /// Keep a signed ProfileInstallationResult (BF37) of the RSP session.
     pub(crate) fn queue_install_result(&mut self, pir: &[u8]) -> Result<(), NotificationError> {
@@ -310,12 +510,24 @@ impl Euicc {
     /// is used even if the notification cannot be stored; none is made if
     /// the sequence counter cannot be (the number would come again after a
     /// restart).
+    #[cfg(test)]
     fn queue_notification(
         &mut self,
         event: NotificationEvent,
         address: &[u8],
         iccid: Option<&[u8; 10]>,
         cred: usize,
+    ) -> Result<(), NotificationError> {
+        self.queue_notification_inner(event, address, iccid, cred, None)
+    }
+
+    fn queue_notification_inner(
+        &mut self,
+        event: NotificationEvent,
+        address: &[u8],
+        iccid: Option<&[u8; 10]>,
+        cred: usize,
+        mut tx_budget: Option<&mut (usize, usize)>,
     ) -> Result<(), NotificationError> {
         let mut b = TlvBuilder::new(METADATA_MAX);
         let m = b.open(tag::NOTIFICATION_METADATA);
@@ -328,7 +540,123 @@ impl Euicc {
         }
         b.close(m);
         let metadata = b.finish().map_err(|_| NotificationError::TooLarge)?;
+        if let Some((cnt, bytes)) = tx_budget.as_deref_mut() {
+            let rec_len = RECORD_HEADER + metadata.len();
+            if *cnt + 1 > EUICC_MAX_NOTIFS || *bytes + rec_len > EUICC_NOTIF_BUF_SIZE {
+                return Err(NotificationError::TooLarge);
+            }
+            self.notif.add(KIND_OTHER, cred as u8, &metadata)?;
+            *cnt += 1;
+            *bytes += rec_len;
+            return Ok(());
+        }
         self.notif.add(KIND_OTHER, cred as u8, &metadata)
+    }
+
+    /// Capture the notification parameters of `slot` before erasing it so
+    /// Delete Notifications are only published once erasure succeeds.
+    /// Allocates the metadata copy fallibly so constrained heaps never abort.
+    pub(crate) fn stage_profile_notification(
+        &self,
+        slot: SlotId,
+    ) -> Result<Option<StagedNotification>, NotificationError> {
+        self.stage_profile_notification_inner(slot, false)
+    }
+
+    fn stage_profile_notification_inner(
+        &self,
+        slot: SlotId,
+        fail_oom: bool,
+    ) -> Result<Option<StagedNotification>, NotificationError> {
+        let Some(p) = self.profiles.get(slot) else {
+            return Ok(None);
+        };
+        let src = p.metadata();
+        let mut metadata = Vec::new();
+        if fail_oom || metadata.try_reserve_exact(src.len()).is_err() {
+            return Err(NotificationError::StorageFailed);
+        }
+        metadata.extend_from_slice(src);
+        Ok(Some(StagedNotification { metadata, iccid: *p.iccid(), cred: p.credential().unwrap_or(0) }))
+    }
+
+    /// Emit notifications for a previously staged profile snapshot.
+    /// Ordinary operations use `fail_fast = false` (best-effort across all
+    /// independent destinations); transactional Device Change uses `fail_fast = true`
+    /// to stop immediately on the first error.
+    fn emit_staged_notification_inner(
+        &mut self,
+        staged: &StagedNotification,
+        event: NotificationEvent,
+        last_address: Option<&[u8]>,
+        fail_fast: bool,
+    ) -> Result<(), NotificationError> {
+        let mut result = Ok(());
+        let mut tx_budget = (0usize, 0usize);
+        let config = Tlv::parse(&staged.metadata).and_then(|m| m.find(tag::NOTIFICATION_CONFIGURATION_INFO));
+        for e in config.iter().flat_map(|c| c.children()) {
+            let (Some(events), Some(address)) = (e.find(configuration::OPERATION), e.find(configuration::ADDRESS))
+            else {
+                continue;
+            };
+            if last_address == Some(address.val) || events.bits().is_none_or(|b| b & event.mask() == 0) {
+                continue;
+            }
+            let r = self.queue_notification_inner(
+                event,
+                address.val,
+                Some(&staged.iccid),
+                staged.cred,
+                fail_fast.then_some(&mut tx_budget),
+            );
+            if let Err(e) = r {
+                if fail_fast {
+                    return Err(e);
+                }
+                result = Err(e);
+            }
+        }
+        if let Some(address) = last_address {
+            let r = self.queue_notification_inner(
+                event,
+                address,
+                Some(&staged.iccid),
+                staged.cred,
+                fail_fast.then_some(&mut tx_budget),
+            );
+            if let Err(e) = r {
+                if fail_fast {
+                    return Err(e);
+                }
+                result = Err(e);
+            }
+        }
+        result
+    }
+
+    /// Emit notifications for a previously staged profile snapshot (best-effort
+    /// across all independent destinations for ordinary profile operations).
+    pub(crate) fn emit_staged_notification(
+        &mut self,
+        staged: &StagedNotification,
+        event: NotificationEvent,
+        last_address: Option<&[u8]>,
+    ) -> Result<(), NotificationError> {
+        self.emit_staged_notification_inner(staged, event, last_address, false)
+    }
+
+    /// Transactional notification emission (fail-fast on first error, used by
+    /// Device Change so a failed destination does not emit subsequent ones).
+    pub(crate) fn notify_profile_event_transactional(
+        &mut self,
+        slot: SlotId,
+        event: NotificationEvent,
+        last_address: Option<&[u8]>,
+    ) -> Result<(), NotificationError> {
+        let Some(staged) = self.stage_profile_notification(slot)? else {
+            return Ok(());
+        };
+        self.emit_staged_notification_inner(&staged, event, last_address, true)
     }
 
     /// The notifications of an operation on the profile in `slot`, to the
@@ -342,30 +670,10 @@ impl Euicc {
         event: NotificationEvent,
         last_address: Option<&[u8]>,
     ) -> Result<(), NotificationError> {
-        let p = self.profiles.get(slot);
-        let md = p.metadata().to_vec();
-        let iccid = *p.iccid();
-        let cred = p.credential().unwrap_or(0);
-        let mut result = Ok(());
-        let config = Tlv::parse(&md).and_then(|m| m.find(tag::NOTIFICATION_CONFIGURATION_INFO));
-        for e in config.iter().flat_map(|c| c.children()) {
-            let (Some(events), Some(address)) = (e.find(configuration::OPERATION), e.find(configuration::ADDRESS))
-            else {
-                continue;
-            };
-            if last_address == Some(address.val) || events.bits().is_none_or(|b| b & event.mask() == 0) {
-                continue;
-            }
-            if let Err(e) = self.queue_notification(event, address.val, Some(&iccid), cred) {
-                result = Err(e);
-            }
-        }
-        if let Some(address) = last_address {
-            if let Err(e) = self.queue_notification(event, address, Some(&iccid), cred) {
-                result = Err(e);
-            }
-        }
-        result
+        let Some(staged) = self.stage_profile_notification(slot)? else {
+            return Ok(());
+        };
+        self.emit_staged_notification(&staged, event, last_address)
     }
 
     /// ES10b.ListNotification (BF28, SGP.22 5.7.9)
@@ -486,7 +794,7 @@ mod tests {
         let nt = storage_get_nt();
         // [kind][cred][len_hi][len_lo][BF2F ...]: a.example, then b.example last
         assert_eq!(&nt[..4], &[KIND_OTHER, 1, 0, 33]);
-        let notif = Notifications { list: nt.clone() };
+        let notif = Notifications { list: nt.clone(), load_failed: false };
         let r: Vec<_> = notif.records().collect();
         assert_eq!(r.len(), 2);
         assert_eq!(
@@ -595,5 +903,76 @@ mod tests {
             }
         }
         assert_eq!(total, EUICC_MAX_NOTIFS);
+    }
+
+    #[test]
+    fn load_oom_preserves_durable_notifications() {
+        let _g = RSP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut e = fresh();
+        assert!(e.queue_notification(NotificationEvent::Delete, b"durable.example", None, 0).is_ok());
+        let stored_before = crate::platform::storage_get(KEY).unwrap();
+        assert!(!stored_before.is_empty());
+
+        // Simulate OOM during boot notification load: subsequent add(), remove(),
+        // and identity replacement (via is_empty()) must fail closed and never
+        // overwrite durable pending notifications.
+        e.notif.load_inner(true);
+        assert!(e.notif.load_failed);
+        assert!(!e.notif.is_empty());
+        assert_eq!(e.check_card_empty(), Err(crate::rsp::identity::IdentityError::NotificationsPending));
+        assert_eq!(
+            e.queue_notification(NotificationEvent::Delete, b"new.example", None, 0),
+            Err(NotificationError::StorageFailed)
+        );
+        assert_eq!(e.notif.remove(SequenceNumber(1)), Err(NotificationError::StorageFailed));
+        assert_eq!(crate::platform::storage_get(KEY).unwrap(), stored_before);
+
+        // Once load() succeeds, the original durable notification is still intact.
+        e.notif.load();
+        assert!(!e.notif.load_failed);
+        assert_eq!(e.notif.records().count(), 1);
+
+        // Allocation failure during snapshot(), add(), or stage_profile_notification()
+        // must fail closed without modifying RAM or durable notifications.
+        let list_before = e.notif.list.clone();
+        assert_eq!(e.notif.snapshot_inner(true), Err(NotificationError::StorageFailed));
+        assert_eq!(e.notif.add_inner(KIND_OTHER, 0, b"payload", true), Err(NotificationError::StorageFailed));
+        let s0 = SlotId::new(0).unwrap();
+        e.profiles.insert_for_test(s0, [0x98; 10], alloc::vec![0xBF, 0x25, 0x00], Some(0));
+        assert!(matches!(e.stage_profile_notification_inner(s0, true), Err(NotificationError::StorageFailed)));
+        assert_eq!(e.notif.list, list_before);
+        assert_eq!(crate::platform::storage_get(KEY).unwrap(), stored_before);
+
+        assert!(e.queue_notification(NotificationEvent::Delete, b"new.example", None, 0).is_ok());
+        assert_eq!(e.notif.records().count(), 2);
+
+        // Ordinary multi-destination notification emission must remain best-effort:
+        // a failure at the first destination (oversized address -> TooLarge) must
+        // not suppress delivery to the second independent destination.
+        e.notif.clear();
+        let bad_addr = [b'x'; 512];
+        let two_dest_md = crate::tlv::tlv(
+            Tag(0xBF25),
+            &crate::tlv::tlv(
+                tag::NOTIFICATION_CONFIGURATION_INFO,
+                &[
+                    crate::tlv::tlv(
+                        der::SEQUENCE,
+                        &[crate::tlv::tlv(Tag(0x80), &[0x04, 0x40]), crate::tlv::tlv(Tag(0x81), &bad_addr)].concat(),
+                    ),
+                    crate::tlv::tlv(
+                        der::SEQUENCE,
+                        &[crate::tlv::tlv(Tag(0x80), &[0x04, 0x40]), crate::tlv::tlv(Tag(0x81), b"second.example")]
+                            .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        e.profiles.insert_for_test(s0, [0x98; 10], two_dest_md, Some(0));
+        assert_eq!(e.notify_profile_event(s0, NotificationEvent::Enable, None), Err(NotificationError::TooLarge));
+        assert_eq!(e.notif.records().count(), 1);
+
+        e.factory_reset();
     }
 }

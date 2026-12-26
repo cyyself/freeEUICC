@@ -42,7 +42,7 @@ pub(crate) mod javacard;
 pub use crypto::Curve;
 /// the log macros of the core (`loge!` .. `logd!`)
 pub(crate) use platform::{logd, loge, logi, logw};
-pub use rsp::profiles::EUICC_MAX_PROFILES;
+pub use rsp::profiles::{DEFAULT_MAX_PROFILES, EUICC_MAX_PROFILES};
 
 /// The eUICC identity: the types of [`Euicc::identity_begin`] and the calls
 /// after it.
@@ -134,6 +134,13 @@ pub struct Config {
     /// at any point can then not give a wrong attempt back (one storage write per
     /// VERIFY).  Off: only a wrong attempt is stored, before the answer.
     pub pin_counter_first: bool,
+    /// Maximum number of profile slots the card will allow (`1..=EUICC_MAX_PROFILES`).
+    /// Defaults to [`DEFAULT_MAX_PROFILES`] (8).  Profile slots are stored sparsely
+    /// in RAM, so raising this only allocates memory for installed profiles.  If
+    /// lowered below the number of already-installed profiles, existing profiles
+    /// remain accessible and deletable, while new installations are refused until
+    /// occupied count drops below `max_profiles`.
+    pub max_profiles: usize,
 }
 
 impl Default for Config {
@@ -145,6 +152,7 @@ impl Default for Config {
             default_dp_address: "".into(),
             sas_accreditation_number: "FREEEUICC-TEST".into(),
             pin_counter_first: false,
+            max_profiles: rsp::profiles::DEFAULT_MAX_PROFILES,
         }
     }
 }

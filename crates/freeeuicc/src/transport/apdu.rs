@@ -155,6 +155,12 @@ pub trait ApduCard {
     fn response_state(&mut self) -> &mut State;
     /// The interface the current command arrived on.
     fn interface(&self) -> Interface;
+    /// Largest response APDU (data + SW1 SW2) this card may produce.
+    /// Defaults to [`RESPONSE_MAX`]; cards with many profiles may raise this
+    /// (buffers grow lazily via fallible allocation).
+    fn max_response(&self) -> usize {
+        RESPONSE_MAX
+    }
     /// One command APDU (short, case 1-4; case 3/4 as header, Lc and data):
     /// its whole response, at most `max` bytes with SW1 SW2.  `fetch`: the
     /// data of a command sent as its header only, on demand.
@@ -385,8 +391,9 @@ pub fn command<C: ApduCard + ?Sized>(
         capdu[Header::LEN..len].copy_from_slice(d);
     }
     let mut fetched = fetch.map(|inner| Fetched { inner, received: false });
+    let max_resp = card.max_response();
     let Response { data: answer, sw } =
-        card.process_apdu(&capdu[..len], RESPONSE_MAX, fetched.as_mut().map(|f| f as &mut dyn DataFetch));
+        card.process_apdu(&capdu[..len], max_resp, fetched.as_mut().map(|f| f as &mut dyn DataFetch));
     if let Some(closed) = channel_closed(header, sw) {
         card.response_state().slots(iface).drop_channel(closed);
     }
@@ -529,7 +536,8 @@ pub fn command_t1<C: ApduCard + ?Sized>(card: &mut C, capdu: &[u8], max: usize) 
         logw!("T=1: no response buffer free (answers pending on other channels)");
         return Response::status(Sw::NOT_ENOUGH_MEMORY);
     };
-    let Response { data: answer, sw } = card.process_apdu(capdu, RESPONSE_MAX, None);
+    let max_resp = card.max_response();
+    let Response { data: answer, sw } = card.process_apdu(capdu, max_resp, None);
     if let Some(closed) = channel_closed(&header, sw) {
         card.response_state().slots(iface).drop_channel(closed);
     }

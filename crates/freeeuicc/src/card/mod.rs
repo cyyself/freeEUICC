@@ -47,14 +47,16 @@ impl Euicc {
         rjcvm::set_log(crate::javacard::log_to_core); // the runtime's log lines into the core's
         self.identity.load(); // credential sets and EID: provisioned or SGP.26
         self.rsp_session_reset();
-        self.profiles.load(&self.cfg.default_dp_address);
-        self.profiles.convert_storage();
+        // Load fixed/mandatory subsystems before sparse profile loading so a
+        // large profile population cannot starve them of heap.
         self.notif.load();
         self.crl.load();
+        self.responses.alloc();
+        self.profiles.load(&self.cfg.default_dp_address);
+        self.profiles.convert_storage();
         self.jc_load_state();
         self.activate_profile_fs();
         self.reset_card_session();
-        self.responses.alloc();
         self.responses.clear(Interface::Terminal);
         logi!("eUICC ready, EID {}", Hex(&self.identity.eid()));
     }
@@ -151,6 +153,16 @@ impl Euicc {
         logi!("default SM-DP+: '{}'", String::from_utf8_lossy(self.profiles.default_dp_address()));
     }
 
+    /// Effective profile slot limit (`1..=EUICC_MAX_PROFILES`), locked to 8 in
+    /// C-compat test replay mode.
+    pub(crate) fn max_profiles(&self) -> usize {
+        if crate::c_compat() {
+            crate::rsp::profiles::DEFAULT_MAX_PROFILES
+        } else {
+            self.cfg.max_profiles.clamp(1, crate::EUICC_MAX_PROFILES)
+        }
+    }
+
     /// Delete all profiles, notifications and settings.
     pub fn factory_reset(&mut self) {
         if self.ext_busy {
@@ -162,19 +174,39 @@ impl Euicc {
         // the file system is built once, at the end (not as the presented profile is
         // erased, nor as the extension sets its fallback profile)
         self.fs_deferred = true;
-        for slot in crate::rsp::profiles::SlotId::all() {
-            self.erase_profile(slot);
+        // Scan all addressable slots on factory reset so even orphaned high-slot
+        // filesystem chunks from an interrupted install are wiped, and update
+        // the slot bitmap once at the end instead of per-slot.
+        let mut reset_ok = true;
+        for idx in 0..crate::EUICC_MAX_PROFILES {
+            if let Some(slot) = crate::rsp::profiles::SlotId::new(idx) {
+                if !matches!(self.erase_profile_raw(slot), Ok(crate::rsp::profiles::EraseOutcome::Complete)) {
+                    reset_ok = false;
+                }
+            }
         }
-        self.notif.clear();
-        let _ = plat().storage_erase(KEY_JAVACARD_STATE);
-        self.jc_tk_erase();
-        self.jc_access_erase();
-        self.jc_load_state(); // nothing stored any more: empties the Java Card runtime
-        self.crl.erase();
-        let _ = plat().storage_erase(KEY_CARD_STATE);
-        self.fs.dirty = false;
-        self.profiles.load(&self.cfg.default_dp_address);
-        self.with_extension((), |ext, card| ext.factory_reset(card)); // its state too
+        if self.profiles.sync_slot_bitmap().is_err() {
+            reset_ok = false;
+        }
+        if !self.profiles.any_used() {
+            self.notif.clear();
+            let _ = plat().storage_erase(KEY_JAVACARD_STATE);
+            self.jc_tk_erase();
+            self.jc_access_erase();
+            self.jc_load_state(); // nothing stored any more: empties the Java Card runtime
+            self.crl.erase();
+            let _ = plat().storage_erase(KEY_CARD_STATE);
+            self.fs.dirty = false;
+            self.profiles.load(&self.cfg.default_dp_address);
+            self.with_extension((), |ext, card| ext.factory_reset(card)); // its state too
+        } else {
+            // At least one profile survived (e.g. "pe" write or erase failed):
+            // preserve shared notifications, Java Card state, card state ("st"),
+            // and extension state belonging to surviving profiles so a later
+            // factory_reset() can retry cleanly.
+            let _ = self.profiles.save_state();
+            self.profiles.load(&self.cfg.default_dp_address);
+        }
         self.fs_deferred = false;
         self.activate_profile_fs();
         if self.terminal_profile_received() && self.terminal_active() {
@@ -183,7 +215,11 @@ impl Euicc {
         self.rsp_session_reset();
         self.reset_interface(Interface::HostA);
         self.reset_interface(Interface::HostB);
-        logi!("factory reset done");
+        if reset_ok {
+            logi!("factory reset done");
+        } else {
+            loge!("factory reset incomplete (storage erase failed)");
+        }
     }
 
     // ------------------------------------------------------------ interfaces
@@ -341,6 +377,21 @@ impl ApduCard for Euicc {
 
     fn interface(&self) -> Interface {
         self.command_interface()
+    }
+
+    fn max_response(&self) -> usize {
+        // Worst-case ProfileInfo: stored metadata (up to EUICC_MD_MAX = 1400B,
+        // including icon/names/policies/notifications) plus ICCID, AID, state,
+        // class, nickname (64B) and TLV framing (~200B). TlvBuilder allocates
+        // lazily with fallible try_reserve, so small responses cost zero extra
+        // RAM and an exhausted heap returns SW 6F00 cleanly.
+        const PROFILE_INFO_MAX: usize = crate::rsp::profiles::EUICC_MD_MAX + 200;
+        let max_p = self.max_profiles().max(self.profiles.used_count());
+        if max_p <= crate::DEFAULT_MAX_PROFILES {
+            apdu::RESPONSE_MAX
+        } else {
+            apdu::RESPONSE_MAX.max(max_p.saturating_mul(PROFILE_INFO_MAX).saturating_add(258))
+        }
     }
 
     fn process_apdu(&mut self, capdu: &[u8], max: usize, fetch: Option<&mut dyn DataFetch>) -> Response {

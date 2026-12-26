@@ -179,6 +179,12 @@ pub mod testing {
         static STORAGE_FAILS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         /// The writes and erases of this key fail (see [`fail_storage_key`]).
         static FAILING_KEY: core::cell::RefCell<Option<String>> = const { core::cell::RefCell::new(None) };
+        /// Only `storage_erase` of this key fails (writes succeed).
+        static FAILING_ERASE_KEY: core::cell::RefCell<Option<String>> = const { core::cell::RefCell::new(None) };
+        /// `storage_erase` of this key deletes it first, then returns `Err` (simulates remove_file + sync_dir failure).
+        static FAILING_ERASE_AFTER_DELETE_KEY: core::cell::RefCell<Option<String>> = const { core::cell::RefCell::new(None) };
+        /// `storage_write` of this key persists it first, then returns `Err` (simulates rename + sync_dir failure).
+        static FAILING_WRITE_AFTER_PERSIST_KEY: core::cell::RefCell<Option<String>> = const { core::cell::RefCell::new(None) };
     }
 
     /// A key whose storage writes and erases fail for this thread while it lives.
@@ -194,6 +200,51 @@ pub mod testing {
     pub fn fail_storage_key(key: &str) -> FailingKey {
         FAILING_KEY.with(|k| *k.borrow_mut() = Some(key.to_string()));
         FailingKey
+    }
+
+    /// A key whose `storage_erase` fails (while writes succeed) for this thread.
+    pub struct FailingEraseKey;
+
+    impl Drop for FailingEraseKey {
+        fn drop(&mut self) {
+            FAILING_ERASE_KEY.with(|k| k.borrow_mut().take());
+        }
+    }
+
+    /// Only [`Platform::storage_erase`] of `key` fails.
+    pub fn fail_storage_erase_key(key: &str) -> FailingEraseKey {
+        FAILING_ERASE_KEY.with(|k| *k.borrow_mut() = Some(key.to_string()));
+        FailingEraseKey
+    }
+
+    /// A key whose `storage_erase` deletes the key and then returns `Err`.
+    pub struct FailingEraseAfterDelete;
+
+    impl Drop for FailingEraseAfterDelete {
+        fn drop(&mut self) {
+            FAILING_ERASE_AFTER_DELETE_KEY.with(|k| k.borrow_mut().take());
+        }
+    }
+
+    /// [`Platform::storage_erase`] removes `key` and still returns `Err`.
+    pub fn fail_storage_erase_after_delete(key: &str) -> FailingEraseAfterDelete {
+        FAILING_ERASE_AFTER_DELETE_KEY.with(|k| *k.borrow_mut() = Some(key.to_string()));
+        FailingEraseAfterDelete
+    }
+
+    /// A key whose `storage_write` persists data and then returns `Err`.
+    pub struct FailingWriteAfterPersist;
+
+    impl Drop for FailingWriteAfterPersist {
+        fn drop(&mut self) {
+            FAILING_WRITE_AFTER_PERSIST_KEY.with(|k| k.borrow_mut().take());
+        }
+    }
+
+    /// [`Platform::storage_write`] persists `key` and still returns `Err`.
+    pub fn fail_storage_write_after_persist(key: &str) -> FailingWriteAfterPersist {
+        FAILING_WRITE_AFTER_PERSIST_KEY.with(|k| *k.borrow_mut() = Some(key.to_string()));
+        FailingWriteAfterPersist
     }
 
     /// The storage of `key` fails in this thread now.
@@ -253,13 +304,19 @@ pub mod testing {
                 return Err(StorageError);
             }
             self.store.lock().unwrap().insert(key.to_string(), data.to_vec());
+            if FAILING_WRITE_AFTER_PERSIST_KEY.with(|k| k.borrow().as_deref() == Some(key)) {
+                return Err(StorageError);
+            }
             Ok(())
         }
         fn storage_erase(&self, key: &str) -> Result<(), StorageError> {
-            if storage_fails(key) {
+            if storage_fails(key) || FAILING_ERASE_KEY.with(|k| k.borrow().as_deref() == Some(key)) {
                 return Err(StorageError);
             }
             self.store.lock().unwrap().remove(key);
+            if FAILING_ERASE_AFTER_DELETE_KEY.with(|k| k.borrow().as_deref() == Some(key)) {
+                return Err(StorageError);
+            }
             Ok(())
         }
         fn millis(&self) -> u32 {

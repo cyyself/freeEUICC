@@ -51,8 +51,11 @@ fn node_and_manifest_layout() {
     assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);
     assert_eq!(crc32(crc32(0, b"1234"), b"56789"), 0xCBF4_3926);
     assert_eq!(Key::chunk(SlotId::new(3).unwrap(), 1, 0xA7).as_str(), "p3BA7");
+    assert_eq!(Key::chunk(SlotId::new(239).unwrap(), 1, 0xA7).as_str(), "p239BA7");
     assert_eq!(Key::manifest(SlotId::new(0).unwrap()).as_str(), "p0F");
+    assert_eq!(Key::manifest(SlotId::new(239).unwrap()).as_str(), "p239F");
     assert_eq!(Key::legacy(SlotId::new(7).unwrap()).as_str(), "p7f");
+    assert_eq!(Key::legacy(SlotId::new(239).unwrap()).as_str(), "p239f");
     let mut b = Builder::new().unwrap();
     b.add(&Node { typ: FileType::Mf, size: 3, ..Node::default() }, 0xAB).unwrap();
     let im = b.finish().unwrap();
