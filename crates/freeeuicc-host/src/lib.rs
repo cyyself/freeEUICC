@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use freeeuicc::platform::Level;
 use freeeuicc::transport::Interface;
-use freeeuicc::{Config, Euicc};
+use freeeuicc::{Config, Euicc, EUICC_MAX_PROFILES};
 
 use platform::HostPlatform;
 
@@ -190,7 +190,8 @@ impl Card {
             Err(e) => return Err(OpenError::Io(e)),
         };
         let default_dp = info.as_ref().map_or(options.default_dp.clone(), |i| i.default_dp.clone());
-        let cfg = Config { default_dp_address: default_dp.clone(), ..Config::default() };
+        let cfg =
+            Config { default_dp_address: default_dp.clone(), max_profiles: EUICC_MAX_PROFILES, ..Config::default() };
         let mut euicc = Box::new(Euicc::new(cfg));
         let eid = |e: &Euicc| e.eid().iter().map(|b| format!("{b:02X}")).collect::<String>();
         let created = info.is_none();
